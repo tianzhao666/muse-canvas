@@ -1,0 +1,8 @@
+{
+  "description": "A video generation canvas app with an infinite canvas for image and video nodes, an AI agent panel, and a token balance display.",
+  "entry": "client/dist/index.html",
+  "name": "Muse画布",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "shi-pin-sheng-cheng-hua-bu"
+}

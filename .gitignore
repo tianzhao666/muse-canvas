@@ -1,0 +1,38 @@
+# 依赖与构建产物
+node_modules/
+.bun-cache/
+client/dist/
+client/dist-cvm/
+server/dist/
+server/.generated/
+.space-build/
+.space-build-cvm/
+.harness/
+audits/
+*.tsbuildinfo
+.tsbuildinfo*
+
+# 数据库与媒体资产（用户数据，绝不入库）
+app.db
+app.db-shm
+app.db-wal
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+blobs/
+
+# 密钥与本地配置（第三方 API Key 只存服务端数据库，不进仓库）
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+credentials*
+*secret*
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/
+*.log
