@@ -1,0 +1,37 @@
+MIT License
+
+Copyright (c) 2026 tianzhao666
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Attribution / 署名说明
+
+Parts of the shared visual-core skill rules were adapted (rewritten, not copied
+verbatim) from ideas in the following open projects:
+
+- smixs/visual-skills by Serge Shima (CC BY 4.0) — https://github.com/smixs/visual-skills
+- Vincentwei1021/video-shotcraft (Apache-2.0) — camera-recipe ideas only
+- masonmosen/muse-video-prompt-skill (MIT)
+- Rylaispirit/cinematic-video-prompt-skill (MIT)
+- svenkatreddy/universal-video-skills (MIT)
+
+The CC BY 4.0 attribution above must be retained when redistributing the
+adapted material.
