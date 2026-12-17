@@ -3,9 +3,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 AlignCenterHorizontal, AlignCenterVertical, AlignEndHorizontal, AlignEndVertical,
 AlignHorizontalSpaceBetween, AlignStartHorizontal, AlignStartVertical, AlignVerticalSpaceBetween,
-ArrowDown, ArrowUp, AudioLines, Box, ChevronDown, ChevronLeft, ChevronRight, Clapperboard, Copy, Download, Eye, EyeOff, GripVertical,
+ArrowDown, ArrowUp, AudioLines, Box, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clapperboard, Copy, Download, Eye, EyeOff, GripVertical,
 FolderOpen, Globe, Hand, History, Image as ImageIcon, Keyboard, Layers, LayoutGrid, LayoutTemplate, Loader2, LocateFixed,
-Map as MapIcon, Maximize2, MessageSquarePlus, MoreHorizontal, MousePointer2, Music, Plug,
+Map as MapIcon, Maximize2, MessageSquarePlus, Minimize2, MoreHorizontal, MousePointer2, Music, PanelBottom, PanelRight, PanelTop, Plug,
 Pause, Play, Plus, Redo2, RotateCcw, Search, Send, SlidersHorizontal, Sparkles,
 Settings2, Star, StickyNote, Trash2, Type, Undo2, Upload, UserRound, Video, Wand2, X
 } from "lucide-react";
@@ -20,7 +20,7 @@ const FIELDS = actionFields<typeof Actions>();
 // 与服务端 BUILD_STAMP（server/src/actions.ts）保持一致的构建标识：
 // getState 返回的 buildStamp 与此不一致，说明当前页面是缓存的旧版 bundle，
 // 顶栏会明确提示关闭重开——避免用户拿旧页面重试、再对着旧错误猜原因。
-const CLIENT_BUILD_STAMP = "2026-12-16.13";
+const CLIENT_BUILD_STAMP = "2026-12-17.5";
 
 /* ================= 媒体通道（直连默认 + action 分块兜底） =================
    新旧对比定性（2026-12-10.1，逐项实测，区分已证实与推断）：
@@ -54,6 +54,9 @@ const MEDIA_CHUNK_BYTES = 1_000_000;
 const MEDIA_CHUNK_CONCURRENCY = 2;
 const MEDIA_CACHE_MAX = 3;
 const mediaObjectUrlCache = new Map<string, Promise<string>>();
+// 图片/海报单独缓存：画布常同时显示多张图，不能被视频的 3 个 LRU 挤掉。
+const imageObjectUrlCache = new Map<string, Promise<string>>();
+const IMAGE_CACHE_MAX = 24;
 // 全局串行闸：同一时刻只允许一个视频在分块搬运，后来的排队等待。
 // 分块请求和画布状态同步（getState）走同一条 action 通道，多路并发
 // 曾把通道挤到 getState 失败、整页被失败态接管；串行后通道压力
@@ -89,12 +92,15 @@ async function loadMediaObjectUrl(
   blobKey: string,
   fallbackContentType: string,
   onProgress?: (loaded: number, total: number) => void,
+  cacheKind: "video" | "image" = "video",
 ): Promise<string> {
-  const cached = mediaObjectUrlCache.get(blobKey);
+  const cache = cacheKind === "image" ? imageObjectUrlCache : mediaObjectUrlCache;
+  const cacheMax = cacheKind === "image" ? IMAGE_CACHE_MAX : MEDIA_CACHE_MAX;
+  const cached = cache.get(blobKey);
   if (cached) {
     // LRU 触碰：移到队尾，成为最近使用
-    mediaObjectUrlCache.delete(blobKey);
-    mediaObjectUrlCache.set(blobKey, cached);
+    cache.delete(blobKey);
+    cache.set(blobKey, cached);
     return cached;
   }
   const task = (async () => {
@@ -160,22 +166,24 @@ async function loadMediaObjectUrl(
       release();
     }
   })();
-  mediaObjectUrlCache.set(blobKey, task);
-  while (mediaObjectUrlCache.size > MEDIA_CACHE_MAX) {
-    const oldest = mediaObjectUrlCache.keys().next().value as string | undefined;
+  cache.set(blobKey, task);
+  while (cache.size > cacheMax) {
+    const oldest = cache.keys().next().value as string | undefined;
     if (oldest === undefined || oldest === blobKey) break;
-    const evicted = mediaObjectUrlCache.get(oldest);
-    mediaObjectUrlCache.delete(oldest);
+    const evicted = cache.get(oldest);
+    cache.delete(oldest);
     if (evicted) void evicted.then((u) => URL.revokeObjectURL(u)).catch(() => undefined);
   }
-  task.catch(() => { if (mediaObjectUrlCache.get(blobKey) === task) mediaObjectUrlCache.delete(blobKey); });
+  task.catch(() => { if (cache.get(blobKey) === task) cache.delete(blobKey); });
   return task;
 }
 
 function invalidateMediaObjectUrl(blobKey: string) {
-  const cached = mediaObjectUrlCache.get(blobKey);
-  mediaObjectUrlCache.delete(blobKey);
-  if (cached) void cached.then((u) => URL.revokeObjectURL(u)).catch(() => undefined);
+  for (const cache of [mediaObjectUrlCache, imageObjectUrlCache]) {
+    const cached = cache.get(blobKey);
+    cache.delete(blobKey);
+    if (cached) void cached.then((u) => URL.revokeObjectURL(u)).catch(() => undefined);
+  }
 }
 
 // 下载走同一条分块通道：先取本地 object URL 再触发下载；通道失败时退回
@@ -205,8 +213,137 @@ async function downloadMediaFile(node: { blobKey?: string; url?: string; content
   if (node.url) trigger(node.url);
 }
 
+/* 图片/视频海报双通道显示：直连地址先试，报错或 6 秒仍无画面时自动改走
+   action 分块通道取回字节。生产 WebView/Windows 端直连媒体不可靠时，
+   旧版只剩黑框且无任何提示，用户会误以为图片丢了或网络不好；现在加载、
+   换通道、失败重试都明示在本节点内。 */
+function RobustMediaImage(props: {
+  src?: string;
+  blobKey?: string;
+  contentType?: string;
+  alt: string;
+  className?: string;
+  onAspect?: (aspect: number) => void;
+}) {
+  const [mode, setMode] = useState<"direct" | "chunk" | "failed">("direct");
+  const [objectSrc, setObjectSrc] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [note, setNote] = useState("图片加载中…");
+  const loadedRef = useRef(false);
+  const attemptRef = useRef(0);
+
+  const startChunk = useCallback(() => {
+    if (!props.blobKey) { setMode("failed"); setNote("图片文件引用缺失，无法加载"); return; }
+    const attempt = ++attemptRef.current;
+    setMode("chunk");
+    setLoaded(false);
+    loadedRef.current = false;
+    setNote("直连无画面，正在换用兼容通道加载图片…");
+    void loadMediaObjectUrl(props.blobKey, props.contentType ?? "image/png", undefined, "image")
+      .then((url) => {
+        if (attemptRef.current !== attempt) return;
+        setObjectSrc(url);
+      })
+      .catch((e: unknown) => {
+        if (attemptRef.current !== attempt) return;
+        setMode("failed");
+        setNote(`图片加载失败：${e instanceof Error ? e.message : "未知错误"}`);
+      });
+  }, [props.blobKey, props.contentType]);
+
+  useEffect(() => {
+    attemptRef.current += 1;
+    loadedRef.current = false;
+    setLoaded(false);
+    setObjectSrc(null);
+    setMode(props.src ? "direct" : "chunk");
+    setNote("图片加载中…");
+    if (!props.src && props.blobKey) {
+      const t = window.setTimeout(() => startChunk(), 0);
+      return () => window.clearTimeout(t);
+    }
+    if (props.src && props.blobKey) {
+      const t = window.setTimeout(() => {
+        if (!loadedRef.current) startChunk();
+      }, 6000);
+      return () => window.clearTimeout(t);
+    }
+    return undefined;
+    // startChunk 随 blobKey/contentType 变化；src/blobKey 是本图身份。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.src, props.blobKey]);
+
+  const activeSrc = mode === "chunk" ? objectSrc : mode === "direct" ? props.src : null;
+  return (
+    <>
+      {activeSrc && (
+        <img
+          src={activeSrc}
+          alt={props.alt}
+          draggable={false}
+          className={props.className ?? "h-full w-full object-cover"}
+          onLoad={(e) => {
+            loadedRef.current = true;
+            setLoaded(true);
+            const img = e.currentTarget;
+            if (img.naturalWidth && img.naturalHeight) props.onAspect?.(img.naturalWidth / img.naturalHeight);
+          }}
+          onError={() => {
+            if (mode === "direct" && props.blobKey) startChunk();
+            else {
+              if (props.blobKey) invalidateMediaObjectUrl(props.blobKey);
+              setMode("failed");
+              setNote("图片加载失败，文件可能仍在服务端，可重试");
+            }
+          }}
+        />
+      )}
+      {!loaded && mode !== "failed" && (
+        <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#141415]/55 px-3 text-center">
+          <span className="flex items-center gap-1.5 rounded bg-black/70 px-2 py-1 text-[11px] text-zinc-200">
+            <Loader2 size={11} className="animate-spin" /> {note}
+          </span>
+        </span>
+      )}
+      {mode === "failed" && (
+        <span className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#141415]/92 px-3 text-center">
+          <span className="text-[11px] leading-relaxed text-zinc-400">{note}</span>
+          {props.blobKey && (
+            <button
+              type="button"
+              aria-label={`重新加载图片《${props.alt}》`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                invalidateMediaObjectUrl(props.blobKey as string);
+                startChunk();
+              }}
+              className="rounded-full bg-zinc-100 px-3 py-1 text-[11px] font-medium text-zinc-900"
+            >
+              重新加载图片
+            </button>
+          )}
+        </span>
+      )}
+    </>
+  );
+}
+
 type NodeType = CanvasNode["type"];
 type Panel = "assets" | "layers" | "toolbox" | "search" | "history" | "usage" | "prompts" | "shortcuts" | "projects" | "presets" | "providers" | null;
+
+const PANEL_TITLES: Record<Exclude<Panel, null>, string> = {
+  assets: "资产库", layers: "图层编辑", toolbox: "工具箱", search: "搜索节点",
+  history: "生成历史", usage: "账号额度与用量", prompts: "提示词库",
+  shortcuts: "快捷键", projects: "项目管理", presets: "预设画布", providers: "模型分类 / API",
+};
+
+// 全界面统一的收起/展开小按钮样式：手机默认收起、桌面默认展开，
+// 收起后只留这颗小药丸，不遮画布；展开面板内用同款「收起」按钮。
+const COLLAPSE_PILL_CLASS =
+  "flex items-center gap-1.5 rounded-full border border-zinc-700/80 bg-[#1e1e20]/95 px-3 py-2 text-xs font-medium text-zinc-100 shadow-2xl backdrop-blur hover:bg-zinc-800";
+const COLLAPSE_BTN_CLASS =
+  "flex shrink-0 items-center gap-1 rounded-full bg-zinc-800 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700";
 
 const CAMERAS = ["无", "固定机位", "缓慢推近", "缓慢拉远", "左右摇移", "环绕主体", "跟拍主体", "升降镜头", "手持跟随"];
 const SKILLS: { name: string; template: string }[] = [
@@ -525,20 +662,48 @@ const PROMPT_LIBRARY: { title: string; tag: string; prompt: string }[] = [
   { title: "美食特写", tag: "美食", prompt: "overhead food photography, steam rising, vibrant colors, rustic wooden table, natural light, magazine quality" },
   { title: "角色三视图", tag: "角色", prompt: "FOUR POSES IN ONE PICTURE (exactly this composition): one wide horizontal picture showing the same character four times side by side in a row, left to right: (1) a large close-up portrait taking about one third of the picture width — for a human character a front-facing face close-up, for a pet or animal character a large front-facing head-and-face close-up with the head big and clearly visible; (2) the full body standing and facing forward; (3) the full body standing in strict side profile; (4) the full body standing seen from behind. All four are the same individual character: identical face and facial features, identical fur or hair color and pattern, identical outfit design and colors, identical accessories. Neutral standing pose, limbs relaxed and hanging naturally at the sides, the whole body fully visible, feet and paws not cropped. Plain clean light-gray to white background, even soft lighting, no scenery, no props. No text, no labels, no watermark, no extra characters. Style follows the character description (anime or photorealistic as described)" },
   { title: "短视频封面", tag: "封面", prompt: "eye-catching vertical cover image, bold composition, subject looking at camera, high contrast, space at top for title text" },
+  { title: "30 秒单段叙事", tag: "视频", prompt: "一条约 30 秒单段视频、一段直出不拆段，按时间轴节拍推进：0–6 秒起（开场钩子，主体与场景建立，镜头缓慢推近）、6–15 秒承（主体动作推进，镜头跟拍，信息展开）、15–24 秒转（变化或高潮，景别切换或环绕主体）、24–30 秒合（收尾落点，结尾画面稳定停留）。人物长相/服装/关键配件全程锁定不变，音乐与环境声全程连续不断。把主体、场景、动作换成你的内容。" },
+  { title: "30 秒校园介绍", tag: "视频", prompt: "一条约 30 秒竖屏校园介绍、一段直出：0–8 秒林荫道向镜头走来（阳光透过树叶，镜头后退跟拍）、8–18 秒图书馆书架间取书翻看抬头微笑（暖光，缓慢推近）、18–30 秒湖边伸手接落叶逆光浅笑定格收尾。同一主角服装发型全程一致，每处一句解说词，音乐连续。" },
+  { title: "30 秒口播", tag: "视频", prompt: "一条约 30 秒竖屏口播、一段直出：人物正对镜头半身固定机位，背景简洁不变。0–3 秒钩子句抓注意力，3–24 秒讲清一个核心观点（短句、自然手势与点头），24–30 秒总结加行动引导微笑收尾。台词约 110–130 字，服装发型全程一致。" },
 ];
 
+// 共享视觉核心（与服务端 SHARED_VISUAL_CORE_CONTENT 同步）：只补已有
+// 8 维度/角色一致性/长视频连贯/motion_design 没有的镜头卡、电影术语与
+// 六段式骨架；默认启用为推荐套，用户可在 Skill 列表停用，停用不注入。
+const SHARED_VISUAL_CORE_ID = "builtin-shared-visual-core";
+const RECOMMENDED_SKILL_IDS = [SHARED_VISUAL_CORE_ID];
+const SKILL_PREFS_KEY = "muse-canvas-skill-prefs-v1";
+const SHARED_VISUAL_CORE_CONTENT = "适配 Muse 自家最新模型，按本轮模态只取相关段，不整包复述。防冲突优先级：用户本轮要求＞已有提示词优化 8 维度 / 角色一致性三视图逐字 RGB 锁定 / 长视频连贯 / motion_design＞本核心补充；重叠处不重复注入。视频：单条约 30 秒一段直出，总时长>30 秒才分段。六段式骨架：①时长与画幅 ②主体锁定（外观/服装/左右特征逐字复用）③场景三层（前景/主体层/背景）④0–30 节拍 0–6/6–15/15–24/24–30 秒（更短等比缩放）⑤镜头语言 ⑥声音/对白与硬约束。镜头卡按功能选：开场推近、跟随、环绕、拉远收尾、卡点转场、特写情绪；每段主运镜≤2 种、一个主动作清晰，动作起止与方向连续。电影术语精简：景别/角度、dolly/arc/crane、rim light/golden hour/volumetric light、三分法/引导线/负空间、teal-orange 等；技术词≤8，光线与时段天气一致，风格/色彩/情绪同向，不堆同义词。图片（新模型同样适用）：按主体/构图/光线/风格/文字渲染/参考图分工写；有文字逐字给出并留版式空间，无文字明确 no text, no watermark；参考图逐张注明管脸/服装/场景/构图哪一项；三视图保留系统四联防误判模板，不改版式。质检：抽帧查脸/手/道具/文字/左右特征，段内连贯优先于炫技运镜，发现漂移只改一个变量重做。借鉴来源（规则自写、未整段复制）：video-shotcraft（Apache-2.0，只借镜头配方，不引入 Remotion）；muse-video-prompt-skill（MIT，六段式）；smixs/visual-skills（CC BY 4.0，Serge Shima — github.com/smixs/visual-skills）；cinematic-video-prompt-skill（MIT，电影术语）；universal-video-skills（MIT，十件套方法）。";
+
+function loadSkillPrefs(): { active: string[]; disabled: string[] } {
+  try {
+    const raw = localStorage.getItem(SKILL_PREFS_KEY);
+    if (!raw) return { active: [...RECOMMENDED_SKILL_IDS], disabled: [] };
+    const parsed = JSON.parse(raw) as { active?: unknown; disabled?: unknown };
+    const clean = (v: unknown) => Array.isArray(v)
+      ? [...new Set(v.filter((x): x is string => typeof x === "string" && x.length <= 64))].slice(0, 15)
+      : [];
+    const disabled = clean(parsed.disabled);
+    const active = clean(parsed.active).filter((id) => !disabled.includes(id)).slice(0, 5);
+    return { active, disabled };
+  } catch {
+    return { active: [...RECOMMENDED_SKILL_IDS], disabled: [] };
+  }
+}
+
 const BUILTIN_SKILLS: { id: string; name: string; desc: string; content: string }[] = [
+  { id: SHARED_VISUAL_CORE_ID, name: "shared-visual-core · 共享视觉核心", desc: "推荐 · 默认启用：六段式/镜头卡/电影术语/图片写法/质检，适配 Muse 30 秒模型", content: SHARED_VISUAL_CORE_CONTENT },
   { id: "builtin-core", name: "core · 通用创作", desc: "通用总控：判断产物类型，选最短路径落节点", content: "先判断要文本、图片还是视频，再选最短路径：每个产物一个节点、标题可引用、上下游连线；提示词按「主体+动作+场景+光线+镜头+风格」结构写。" },
-  { id: "builtin-workflow", name: "workflow · 创作工作流", desc: "端到端链路：想法→剧本→角色图→分镜图→视频", content: "顺序：想法 → 剧本/分镜（先在聊天里完整给出，不建文本节点）→ 角色参考图 → 分镜图片 → 视频，媒体节点逐级连线，标题带步骤序号；超出单次生成上限的节点先建好待生成。" },
-  { id: "builtin-script", name: "script · 剧本开发", desc: "短视频剧本：钩子、冲突、反转，口语化台词", content: "3 秒钩子、冲突推进、信息增量、结尾反转或引导；台词单句不超过 20 字，标注时长与画面；完整剧本直接在聊天里给出，不建文本节点（除非用户明确要求放到画布）。" },
+  { id: "builtin-workflow", name: "workflow · 创作工作流", desc: "端到端链路：想法→剧本→角色图→分镜图→视频", content: "顺序：想法 → 剧本/分镜（先在聊天里完整给出，不建文本节点）→ 角色参考图 → 首帧图片 → 视频，媒体节点逐级连线，标题带步骤序号。单条视频最长约 30 秒：30 秒内只建 1 个视频节点一段直出，>30 秒才分段；超出单次生成上限的节点先建好待生成。" },
+  { id: "builtin-script", name: "script · 剧本开发", desc: "短视频剧本：钩子、冲突、反转，口语化台词", content: "默认按 30 秒单段写起承转合时间轴：0–6 秒钩子、6–15 秒冲突推进/信息增量、15–24 秒转折、24–30 秒结尾反转或引导；台词单句不超过 20 字，标注每个节拍的时间段与画面；>30 秒才拆段（每段≤30 秒）。完整剧本直接在聊天里给出，不建文本节点（除非用户明确要求放到画布）。" },
   { id: "builtin-image", name: "image · 图片生成", desc: "单图生成：结构化英文生图提示词", content: "提示词结构：主体细节、场景、光线、构图/景别、风格、画质词，负面约束（no text, no watermark）写尾部；建图片节点并自动生成。" },
   { id: "builtin-image-storyboard", name: "image-storyboard · 分镜图", desc: "分镜脚本 + 逐镜分镜图，角色场景连贯", content: "先在聊天里给出分镜脚本（镜号/景别/画面/台词/运镜），再逐镜建图片节点并连线，提示词重复角色与场景关键特征。" },
   { id: "builtin-image-character-sheet", name: "image-character-sheet · 角色设定图", desc: "角色定妆：设定在聊天给出 + 三视图参考图", content: "角色外观设定先在聊天里写清，再建三视图图片节点：四联版式——横版宽图从左到右为左侧约三分之一宽的大近景照（人物为正面面部特写、宠物为头部/面部大近景）、正面全身、正侧面全身、背面全身，同一角色外观特征完全一致，中性站姿、全身完整不裁切，浅色纯背景、无道具、无文字标签，风格跟随描述不写死动漫风；版式模板由系统逐字注入实际生图提示词；后续镜头引用三视图保持一致。" },
-  { id: "builtin-video", name: "video · 视频生成", desc: "视频生成总控：动作+场景+运镜提示词", content: "中文提示词按「主体动作（起止状态）+场景+运镜+氛围+节奏」写，动作单一明确；建视频节点自动生成，有参考图时连线并可设首帧。" },
-  { id: "builtin-video-single-shot", name: "video-single-shot · 单镜头视频", desc: "一镜到底：起止画面与运镜路径明确", content: "一个连续镜头完成叙事：起始画面、主体运动轨迹、镜头运动、结束画面写进提示词，不切镜，只建 1 个视频节点。" },
-  { id: "builtin-video-multi-shot", name: "video-multi-shot · 多镜头视频", desc: "短多镜头拆镜：逐镜视频节点，风格一致", content: "先分镜文本拆镜，再逐镜建视频节点，角色/场景/光线一致；单次自动生成第 1 条，其余建好待生成。分工：总时长超过约 10 秒、需要多片段逐段生成再拼接成完整长片的，走 video-long-form 长视频生成 Skill。" },
-  { id: "builtin-video-long-form", name: "video-long-form · 长视频生成", desc: "多片段长视频成片：三视图定角色+分镜表+逐段生成+自动合成", content: "长视频成片流程（>约10秒、多片段拼接）：硬限制先说明（单条约10秒、每条消息最多6条/单批约60秒，超60秒分批、等用户说继续）；开工先换算总时长→条数/批次。先生成主角三视图定角色（四联版式），角色锁定词逐字复用不缩写（脸→眼睛→眉鼻唇→头发→左右特征→上身→下身→鞋→材质，颜色写RGB范围）。先在聊天里完整给出分镜表（每幕：场景/动作/机位/接点判定 续/切/匹配/搭桥/路线/声音/首帧图状态）并存入项目状态，不自动建分镜文本节点，确认后逐段生成。默认每段先生成分镜首帧图（第1段用三视图+原始参考，第2段起加上段尾帧，尾帧只是软参考、不是首帧，禁止声称首帧锁定），核对过关才生成视频；同场景同机位续走可无首帧图。每段提示词三段式：参考图清单/保留项（角色全文逐字复述+禁止清单）/只写唯一新变化。严格按幕顺序逐条生成不并行，全部片段完成后自动按顺序合成一个完整视频新节点（标注总时长与段数）；多批每批先合成、全部完成再合成总片。汇报用结构化 Markdown：幕次与接点判定、规格、每段传图清单、漂移与修复、自检结果、已知限制。用户表达长视频意图时 Agent 会自动调用本 Skill，无需手动勾选。" },
-  { id: "builtin-video-extension", name: "video-extension · 视频延展", desc: "基于选中节点续写下一段，保持衔接", content: "引用选中节点与上游，续写下一段动作或换角度重拍同一主体，新视频节点从原节点连线；未选中时先请用户选中。" },
+  { id: "builtin-video", name: "video · 视频生成", desc: "视频生成总控：单段最长 30 秒 · 时间轴节拍提示词", content: "单条一次可生成约 30 秒，默认 30 秒一段直出、只建 1 个视频节点。中文提示词按「人物锁定+场景+起承转合时间轴（0–6/6–15/15–24/24–30 秒）+镜头运动+音频连续+硬性约束」写；有固定角色先三视图→首帧→单段视频；有参考图时连线并可设首帧。>30 秒走长视频分段。" },
+  { id: "builtin-video-single-shot", name: "video-single-shot · 单镜头视频", desc: "一镜到底：单段最长 30 秒 · 起止画面与运镜路径明确", content: "一个连续镜头完成叙事（最长约 30 秒）：按 0–6/6–15/15–24/24–30 秒节拍写起始画面、主体运动轨迹、镜头运动、结束画面，不切镜，只建 1 个视频节点；超过 30 秒的连续叙事走长视频连贯模式末帧接力。" },
+  { id: "builtin-video-multi-shot", name: "video-multi-shot · 多镜头视频", desc: "多镜头写进一条 30 秒时间轴，一段直出", content: "30 秒内的多镜头优先写进同一条视频的提示词时间轴（0–6/6–15/15–24/24–30 秒节拍内切镜，注明景别/动作/运镜），只建 1 个视频节点，角色/场景/光线一致；明确要逐镜独立节点对比时才拆节点。分工：总时长超过 30 秒、需要多片段逐段生成再拼接的，走 video-long-form 长视频生成 Skill。" },
+  { id: "builtin-video-long-form", name: "video-long-form · 长视频生成", desc: "总时长>30 秒才分段：三视图定角色+分镜表+逐段生成+自动合成", content: "长视频成片流程（总时长>30 秒、多片段拼接；30 秒内一段直出不用本 Skill）：硬限制先说明（单条一次可生成约 30 秒，每段≤30 秒、末段取余数，如 60 秒=2 段、90 秒=3 段、45 秒=30+15；每条消息最多 6 条/单批约 180 秒，超 180 秒分批、等用户说继续）；开工先换算总时长→条数/批次。先生成主角三视图定角色（四联版式），角色锁定词逐字复用不缩写（脸→眼睛→眉鼻唇→头发→左右特征→上身→下身→鞋→材质，颜色写RGB范围）。先在聊天里完整给出分镜表（每段：场景/动作/机位/接点判定 续/切/匹配/搭桥/路线/声音/首帧图状态）并存入项目状态，不自动建分镜文本节点，确认后逐段生成。默认每段先生成分镜首帧图（第 1 段用三视图+原始参考，第 2 段起加上段尾帧，尾帧只是软参考、不是首帧，禁止声称首帧锁定），核对过关才生成视频；同场景同机位续走可无首帧图。每段提示词三段式：参考图清单/保留项（角色全文逐字复述+禁止清单）/本段新变化按时间轴节拍写（30 秒段 0–6/6–15/15–24/24–30 秒）。严格按段顺序逐条生成不并行，全部片段完成后自动按顺序合成一个完整视频新节点（标注总时长与段数）；多批每批先合成、全部完成再合成总片。汇报用结构化 Markdown：段次与接点判定、规格、每段传图清单、漂移与修复、自检结果、已知限制。用户表达长视频意图时 Agent 会自动调用本 Skill，无需手动勾选。" },
+  { id: "builtin-video-extension", name: "video-extension · 视频延展", desc: "基于选中节点续写下一段，保持衔接", content: "引用选中节点与上游，续写下一段（单段最长约 30 秒，按 0–30 秒时间轴写节拍）动作或换角度重拍同一主体，新视频节点从原节点连线；未选中时先请用户选中。" },
   { id: "builtin-video-editing", name: "video-editing · 视频剪辑", desc: "复用已有片段编排顺序与转场", content: "把已有图片/视频按叙事顺序整理连线，给出时长与转场建议；优先复用已有媒体，缺镜头才补建。" },
   { id: "builtin-audio", name: "audio · 音频", desc: "对白/旁白文案与 BGM、音效方案", content: "台词旁白（语气/停顿/时长）与 BGM、音效需求直接在聊天里给出；音频文件需上传到音频节点。" },
   { id: "builtin-organize", name: "organize · 画布整理", desc: "重新排布节点、补连线、规范标题", content: "按连线关系从左到右分层排布节点（必然执行整理）：源节点在左、下游逐列向右，不同工作流上下分块，孤立节点单独成块；补齐明显缺失连线；只整理不生成、不删除。" },
@@ -684,6 +849,24 @@ function parseMentionTokens(prompt: string): { label: string; kind: MentionKind;
 }
 
 /* 浮层点外关闭 hook：open 时监听文档 pointerdown 与 Esc，点击 root 外或按 Esc 调 onClose */
+// 窄屏判定（与 Agent 面板的 lg 断点一致）：<1024 视为手机/小平板，
+// 顶栏、底部控制条、Agent、节点编辑、长视频横幅与分镜时间轴默认收起为
+// 小按钮；桌面默认展开。用户手动展开/收起后以用户选择为准（override），
+// 旋转/缩放跨断点时未手动改过的面板跟随新断点的默认。
+function useIsNarrowViewport(): boolean {
+  const [narrow, setNarrow] = useState(
+    () => typeof window !== "undefined" && window.matchMedia("(max-width: 1023px)").matches,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 1023px)");
+    const onChange = () => setNarrow(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return narrow;
+}
+
 function useOutsideClose<T extends HTMLElement>(open: boolean, onClose: () => void) {
   const ref = useRef<T>(null);
   const closeRef = useRef(onClose);
@@ -906,7 +1089,7 @@ const GEN_STAGE_LABEL: Record<GenStage, string> = {
   text: "出文本", merge: "合成", done: "完成", error: "失败",
 };
 const GEN_DEFAULT_MS: Record<string, number> = {
-  image: 60_000, video: 240_000, merge: 90_000, audio: 60_000, text: 30_000, queued: 60_000,
+  image: 60_000, video: 360_000, merge: 90_000, audio: 60_000, text: 30_000, queued: 60_000,
 };
 
 function genStageOf(node: CanvasNode): GenStage {
@@ -1017,7 +1200,7 @@ function CostEstimate(props: {
       ) : props.modality === "audio" ? (
         <>Muse 原生暂不支持音频生成，需把音频分类切到第三方 API</>
       ) : (
-        <>Muse <span className="font-mono font-semibold text-[#f5c518]">✦{unit * count}</span>（{count} 次原生{label}{count > 1 ? `，✦${unit}/次` : ""}）· 第三方 API 0 次</>
+        <>Muse <span className="font-mono font-semibold text-[#f5c518]">✦{unit * count}</span>（{count} 次原生{label}{count > 1 ? `，✦${unit}/次` : ""}{props.modality === "video" ? "，单段最长 30 秒" : ""}）· 第三方 API 0 次</>
       )}
       {props.note ? <span className="text-zinc-500"> · {props.note}</span> : null}
     </p>
@@ -1068,10 +1251,10 @@ function VersionHistory(props: {
           <div className="flex gap-2">
             <figure className="min-w-0 flex-1">
               <span className="mb-0.5 block text-[10px] text-zinc-500">所选版本</span>
-              {picked.kind === "image" && picked.url ? (
-                <img src={picked.url} alt="所选历史版本" className="aspect-video w-full rounded-md bg-black object-cover" />
-              ) : (picked.kind === "video" || picked.kind === "merge") && picked.posterUrl ? (
-                <img src={picked.posterUrl} alt="所选历史版本海报" className="aspect-video w-full rounded-md bg-black object-cover" />
+              {picked.kind === "image" && (picked.url || picked.blobKey) ? (
+                <span className="relative block aspect-video w-full overflow-hidden rounded-md bg-black"><RobustMediaImage src={picked.url} blobKey={picked.blobKey} contentType={picked.contentType} alt="所选历史版本" /></span>
+              ) : (picked.kind === "video" || picked.kind === "merge") && (picked.posterUrl || picked.posterBlobKey) ? (
+                <span className="relative block aspect-video w-full overflow-hidden rounded-md bg-black"><RobustMediaImage src={picked.posterUrl} blobKey={picked.posterBlobKey} contentType="image/jpeg" alt="所选历史版本海报" /></span>
               ) : picked.kind === "text" ? (
                 <span className="line-clamp-4 block rounded-md bg-zinc-900 px-2 py-1.5 text-[11px] leading-relaxed text-zinc-300">{picked.text}</span>
               ) : (
@@ -1080,10 +1263,10 @@ function VersionHistory(props: {
             </figure>
             <figure className="min-w-0 flex-1">
               <span className="mb-0.5 block text-[10px] text-zinc-500">当前版本</span>
-              {props.node.type === "image" && props.node.url ? (
-                <img src={props.node.url} alt="当前版本" className="aspect-video w-full rounded-md bg-black object-cover" />
-              ) : props.node.posterUrl ? (
-                <img src={props.node.posterUrl} alt="当前版本海报" className="aspect-video w-full rounded-md bg-black object-cover" />
+              {props.node.type === "image" && (props.node.url || props.node.blobKey) ? (
+                <span className="relative block aspect-video w-full overflow-hidden rounded-md bg-black"><RobustMediaImage src={props.node.url} blobKey={props.node.blobKey} contentType={props.node.contentType} alt="当前版本" /></span>
+              ) : props.node.posterUrl || props.node.posterBlobKey ? (
+                <span className="relative block aspect-video w-full overflow-hidden rounded-md bg-black"><RobustMediaImage src={props.node.posterUrl} blobKey={props.node.posterBlobKey} contentType="image/jpeg" alt="当前版本海报" /></span>
               ) : props.node.type === "text" ? (
                 <span className="line-clamp-4 block rounded-md bg-zinc-900 px-2 py-1.5 text-[11px] leading-relaxed text-zinc-300">{props.node.text}</span>
               ) : (
@@ -1117,6 +1300,7 @@ function StoryboardTimeline(props: {
   segments: CanvasNode[];
   mergedNode?: CanvasNode;
   open: boolean;
+  bottomBarOpen: boolean;
   onToggle: () => void;
   onLocate: (node: CanvasNode) => void;
   onReorder: (ids: string[]) => void;
@@ -1126,7 +1310,7 @@ function StoryboardTimeline(props: {
 }) {
   const [dragId, setDragId] = useState<string | null>(null);
   const [overId, setOverId] = useState<string | null>(null);
-  const totalSec = props.segments.reduce((sum, n) => sum + (n.duration ?? 10), 0);
+  const totalSec = props.segments.reduce((sum, n) => sum + (n.duration ?? 0), 0);
   const doneCount = props.segments.filter((n) => n.blobKey).length;
   const move = (index: number, dir: -1 | 1) => {
     const ids = props.segments.map((n) => n.id);
@@ -1147,25 +1331,28 @@ function StoryboardTimeline(props: {
     <div
       data-ui
       aria-label="分镜时间轴"
-      className="absolute bottom-safe-offset-16 left-1/2 z-20 w-fit max-w-[min(940px,calc(100%-1.5rem))] -translate-x-1/2 rounded-2xl border border-zinc-800 bg-[#1e1e20]/95 shadow-2xl"
+      className={`absolute left-3 right-3 z-20 rounded-2xl border border-zinc-800 bg-[#1e1e20]/95 shadow-2xl sm:left-1/2 sm:right-auto sm:w-fit sm:max-w-[min(940px,calc(100%-1.5rem))] sm:-translate-x-1/2 ${props.bottomBarOpen ? "bottom-40 lg:bottom-safe-offset-16" : "bottom-safe-offset-16"} ${props.open ? "" : "sm:rounded-full"}`}
     >
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2">
         <button
           type="button"
           aria-expanded={props.open}
+          aria-label={props.open ? "收起分镜时间轴" : "展开分镜时间轴"}
+          title={props.open ? "收起分镜时间轴" : "展开分镜时间轴"}
           onClick={props.onToggle}
-          className="flex items-center gap-1.5 text-xs font-medium text-zinc-100 hover:text-white"
+          className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-100 hover:text-white"
         >
-          <Clapperboard size={14} className="text-[#f5c518]" />
-          分镜时间轴 · {props.title}
-          <ChevronDown size={13} className={props.open ? "rotate-180 transition-transform" : "transition-transform"} />
+          <Clapperboard size={14} className="shrink-0 text-[#f5c518]" />
+          <span className="max-w-[46vw] truncate sm:max-w-[320px]">分镜时间轴 · {props.title}</span>
+          {props.open ? <ChevronDown size={14} className="shrink-0" /> : <ChevronUp size={14} className="shrink-0" />}
+          <span className="shrink-0 text-[11px] text-zinc-400">{props.open ? "收起" : "展开"}</span>
         </button>
-        <span className="text-[11px] text-zinc-400">
+        <span className="shrink-0 text-[11px] text-zinc-400">
           {doneCount}/{props.segments.length} 段完成 · 总时长约 {totalSec} 秒
         </span>
-        <span className="hidden text-[11px] text-zinc-500 sm:inline">拖拽段落调序 · 点段预览</span>
+        <span className="hidden text-[11px] text-zinc-500 lg:inline">拖拽段落调序 · 点段预览</span>
         <div className="flex-1" />
-        {props.segments.length >= 2 && doneCount === props.segments.length && (
+        {props.open && props.segments.length >= 2 && doneCount === props.segments.length && (
           <button
             type="button"
             disabled={props.merging || props.reordering}
@@ -1203,8 +1390,8 @@ function StoryboardTimeline(props: {
                   className="block w-full text-left"
                 >
                   <span className="relative flex aspect-video items-center justify-center overflow-hidden rounded-lg bg-black">
-                    {node.posterUrl ? (
-                      <img src={node.posterUrl} alt={node.title} className="h-full w-full object-cover" draggable={false} />
+                    {node.posterUrl || node.posterBlobKey ? (
+                      <RobustMediaImage src={node.posterUrl} blobKey={node.posterBlobKey} contentType="image/jpeg" alt={node.title} />
                     ) : (
                       <Video size={20} className="text-zinc-600" />
                     )}
@@ -1214,7 +1401,7 @@ function StoryboardTimeline(props: {
                     </span>
                   </span>
                   <span className="mt-1 block truncate text-[11px] text-zinc-200" title={node.title}>{node.title}</span>
-                  <span className="block text-[10px] text-zinc-500">约 {node.duration ?? 10} 秒</span>
+                  <span className="block text-[10px] text-zinc-500">{node.duration ? `约 ${node.duration} 秒` : "时长未知"}</span>
                 </button>
                 <span className="mt-0.5 flex items-center justify-between">
                   <button
@@ -1249,8 +1436,8 @@ function StoryboardTimeline(props: {
                 className="block w-full text-left"
               >
                 <span className="relative flex aspect-video items-center justify-center overflow-hidden rounded-lg bg-black">
-                  {props.mergedNode.posterUrl ? (
-                    <img src={props.mergedNode.posterUrl} alt={props.mergedNode.title} className="h-full w-full object-cover" draggable={false} />
+                  {props.mergedNode.posterUrl || props.mergedNode.posterBlobKey ? (
+                    <RobustMediaImage src={props.mergedNode.posterUrl} blobKey={props.mergedNode.posterBlobKey} contentType="image/jpeg" alt={props.mergedNode.title} />
                   ) : (
                     <Clapperboard size={20} className="text-zinc-600" />
                   )}
@@ -1269,6 +1456,7 @@ function StoryboardTimeline(props: {
 
 export function App() {
   const queryClient = useQueryClient();
+  const isNarrow = useIsNarrowViewport();
   const stateQuery = useQuery({
     queryKey: ["state"],
     queryFn: () => api.getState({}),
@@ -1282,7 +1470,8 @@ export function App() {
       if (!data) return false;
       // 服务端有本地还没采用的新版本（生成完成回写常发生在本地编辑期间）时保持轮询，
       // 否则生成中→完成的最后一次状态变化可能永远等不到下一次刷新。
-      if (data.version !== versionRef.current) return 2000;
+      if (data.version !== versionRef.current || data.projectId !== projectIdRef.current) return 2000;
+      if ((data.pendingApiJobs ?? 0) > 0) return 5000;
       if (data.canvas.nodes.some((n) => n.status === "generating")) return 3000;
       // 生成完成/失败后服务端自动刷新额度：刷新在途时保持轮询，
       // 新快照一回写顶栏就更新，不用手动点刷新。
@@ -1291,7 +1480,7 @@ export function App() {
       // 自动续跑才需要靠轮询接力；待确认（awaiting_confirm）不轮询、
       // 不自动生成，等用户在横幅确认预计消耗。
       const lvp = data.canvas.longVideoProject;
-      const guardAllows = data.quotaGuard.autoResumeEnabled || data.quotaGuard.authorizedSegments > 0;
+      const guardAllows = data.quotaGuard.autoResumeEnabled && data.quotaGuard.authorizedSegments > 0;
       const lvpRetryable = lvp && guardAllows && !data.quotaGuard.frozen && (
         lvp.status === "generating" || lvp.status === "planning"
         || (lvp.status === "blocked" && (lvp.launchRetryCount ?? 0) < 6
@@ -1320,12 +1509,13 @@ export function App() {
     return () => window.clearInterval(t);
   }, [stateIsError]);
 
-  const [canvas, setCanvas] = useState<CanvasData>({ nodes: [], edges: [], presets: [], skills: [], background: "dots", materialCandidates: [], materialQuery: "", sessionStates: [], promptFavorites: [], quotaGuard: { autoResumeEnabled: false, frozen: false } });
+  const [canvas, setCanvas] = useState<CanvasData>({ nodes: [], edges: [], presets: [], skills: [], background: "dots", materialCandidates: [], materialQuery: "", sessionStates: [], promptFavorites: [], quotaGuard: { autoResumeEnabled: true, autoResumeExplicit: false, autoResumeUpdatedAt: 0, frozen: false } });
   const canvasStateRef = useRef(canvas);
   const [syncTick, setSyncTick] = useState(0);
   useEffect(() => { canvasStateRef.current = canvas; }, [canvas]);
   const [projectName, setProjectName] = useState("未命名项目");
   const versionRef = useRef(0);
+  const projectIdRef = useRef(0);
   const dirtyRef = useRef(false);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [saveState, setSaveState] = useState<"saved" | "saving" | "error">("saved");
@@ -1335,6 +1525,11 @@ export function App() {
   const [hideEdges, setHideEdges] = useState(false);
   const [showMinimap, setShowMinimap] = useState(false);
   const [panel, setPanel] = useState<Panel>(null);
+  // 浮动面板收起态：收起后只留一颗带面板名的小按钮，点击再展开；
+  // 与关闭（panel=null）区分，关闭后小按钮一并消失。
+  const [panelCollapsed, setPanelCollapsed] = useState(false);
+  // 节点编辑面板的用户选择（只记当前节点）：未选择时手机默认收起、桌面默认展开。
+  const [nodeEditorOverride, setNodeEditorOverride] = useState<{ id: string; open: boolean } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ sx: number; sy: number; wx: number; wy: number } | null>(null);
   const [createMenu, setCreateMenu] = useState<{ sx: number; sy: number; wx: number; wy: number } | null>(null);
   const pendingInsertRef = useRef<{ x: number; y: number } | null>(null);
@@ -1342,7 +1537,23 @@ export function App() {
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState<{ x: number; y: number } | null>(null);
   const [railTip, setRailTip] = useState<{ label: string; x: number; y: number } | null>(null);
-  const [agentOpen, setAgentOpen] = useState(false);
+  // 顶栏 / 底部控制条 / Agent：手机默认收起为小按钮、桌面默认展开；
+  // override 为空时跟随断点默认，用户点过展开/收起后以用户选择为准。
+  const [topBarOverride, setTopBarOverride] = useState<boolean | null>(null);
+  const topBarOpen = topBarOverride ?? !isNarrow;
+  const [bottomBarOverride, setBottomBarOverride] = useState<boolean | null>(null);
+  const bottomBarOpen = bottomBarOverride ?? !isNarrow;
+  const [agentOpenOverride, setAgentOpenOverride] = useState<boolean | null>(null);
+  const agentOpen = agentOpenOverride ?? !isNarrow;
+  const setAgentOpen = useCallback(
+    (next: boolean | ((open: boolean) => boolean)) => {
+      setAgentOpenOverride((cur) => {
+        const current = cur ?? !isNarrow;
+        return typeof next === "function" ? next(current) : next;
+      });
+    },
+    [isNarrow],
+  );
   const [notice, setNotice] = useState<string | null>(null);
   const [boxSelect, setBoxSelect] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
   const [toolMode, setToolMode] = useState<"select" | "hand">("select");
@@ -1369,7 +1580,8 @@ export function App() {
 
   // 第三方异步任务轮询：画布上有生成中节点时每 8 秒推进一次 api_jobs
   // （原生生成时服务端无待办任务，返回 pending=0，无副作用）。
-  const hasGeneratingNode = canvas.nodes.some((n) => n.status === "generating");
+  const hasGeneratingNode = canvas.nodes.some((n) => n.status === "generating")
+    || (server?.pendingApiJobs ?? 0) > 0;
   useEffect(() => {
     if (!hasGeneratingNode) return;
     let stopped = false;
@@ -1398,11 +1610,16 @@ export function App() {
     const minY = Math.min(...nodes.map((n) => n.y));
     const maxX = Math.max(...nodes.map((n) => n.x + n.w)) + 28;
     const maxY = Math.max(...nodes.map((n) => n.y + 380));
-    const scale = Math.min(1, (rect.width - 96) / Math.max(1, maxX - minX), (rect.height - 96) / Math.max(1, maxY - minY));
-    const clamped = Math.max(0.02, scale);
+    const fitScale = Math.min(1, (rect.width - 96) / Math.max(1, maxX - minX), (rect.height - 96) / Math.max(1, maxY - minY));
+    // 窄屏（手机）不把整条工作流硬压进屏幕：节点 spread 很宽时 fit 会小到
+    // 6% 上下，节点与连线缩成一小团等于看不见。窄屏设 18% 下限、锚定
+    // 工作流起点（最左上），其余靠平移/双指缩放看；桌面保持真 fit 全部。
+    const minScale = rect.width < 700 ? 0.18 : 0.02;
+    const clamped = Math.max(minScale, fitScale);
+    const overflowX = (maxX - minX) * clamped > rect.width;
     setView({
       scale: clamped,
-      x: (rect.width - (maxX - minX) * clamped) / 2 - minX * clamped,
+      x: overflowX ? 16 - minX * clamped : (rect.width - (maxX - minX) * clamped) / 2 - minX * clamped,
       y: Math.max(16, (rect.height - (maxY - minY) * clamped) / 2 - minY * clamped),
     });
   }, []);
@@ -1413,13 +1630,14 @@ export function App() {
   // 表现为生成完不显示、刷新才出现。
   useEffect(() => {
     if (!server) return;
-    if (server.version === versionRef.current) return;
+    if (server.version === versionRef.current && server.projectId === projectIdRef.current) return;
     if (dirtyRef.current) {
       const t = setTimeout(() => setSyncTick((x) => x + 1), 700);
       return () => clearTimeout(t);
     }
     {
       versionRef.current = server.version;
+      projectIdRef.current = server.projectId;
       canvasStateRef.current = server.canvas;
       setCanvas(server.canvas);
       setProjectName(server.name);
@@ -1463,7 +1681,7 @@ export function App() {
           return;
         }
         try {
-          const res = await api.saveCanvas({ name, version: versionRef.current, canvas: next });
+          const res = await api.saveCanvas({ name, version: versionRef.current, projectId: projectIdRef.current || undefined, canvas: next });
           if (res.ok) {
             versionRef.current = res.version;
             dirtyRef.current = false;
@@ -1570,7 +1788,7 @@ export function App() {
         status: "idle",
         ratio: "landscape",
         camera: "无",
-        duration: 10,
+        duration: patch?.blobKey ? undefined : 30,
         color: "#facc15",
         clips: [],
         ...patch,
@@ -1591,6 +1809,8 @@ export function App() {
         x: Math.round(at.x - NODE_META[type].w / 2),
         y: Math.round(at.y - 90),
       });
+      // 明确新建 = 马上要编辑：手机上也直接展开编辑面板并聚焦输入框
+      setNodeEditorOverride({ id: node.id, open: true });
       setTimeout(() => {
         const el = document.querySelector<HTMLTextAreaElement>(`[data-node-id="${node.id}"] textarea`)
           ?? document.querySelector<HTMLInputElement>(`[data-node-id="${node.id}"] input`);
@@ -1618,7 +1838,9 @@ export function App() {
           status: "idle",
           ratio: "landscape",
           camera: "无",
-          duration: 10,
+          // 上传/插入的已有媒体不虚标时长（实际时长以播放器为准）；
+          // 新建生成型视频节点默认 30 秒单段。
+          duration: spec.patch?.blobKey ? undefined : 30,
           color: "#facc15",
           clips: [],
           ...spec.patch,
@@ -1647,7 +1869,7 @@ export function App() {
         status: "idle",
         ratio: "landscape",
         camera: "无",
-        duration: 10,
+        duration: 30,
         color: "#facc15",
         clips: [],
         ...patch,
@@ -1660,6 +1882,7 @@ export function App() {
       });
       setSelected([node.id]);
       setConnectMenu(null);
+      setNodeEditorOverride({ id: node.id, open: true });
       setTimeout(() => {
         document.querySelector<HTMLTextAreaElement>(`[data-node-id="${node.id}"] textarea`)?.focus();
       }, 80);
@@ -1781,10 +2004,11 @@ export function App() {
       const minY = Math.min(...nextNodes.map((n) => n.y));
       const maxX = Math.max(...nextNodes.map((n) => n.x + n.w)) + 28;
       const maxY = Math.max(...nextNodes.map((n) => n.y + estimateNodeHeight(n)));
-      const scale = Math.max(0.02, Math.min(1, (rect.width - 96) / Math.max(1, maxX - minX), (rect.height - 96) / Math.max(1, maxY - minY)));
+      // 与 fitToContent 同口径：窄屏不压到看不见（18% 下限、锚定起点）
+      const scale = Math.max(rect.width < 700 ? 0.18 : 0.02, Math.min(1, (rect.width - 96) / Math.max(1, maxX - minX), (rect.height - 96) / Math.max(1, maxY - minY)));
       setView({
         scale,
-        x: (rect.width - (maxX - minX) * scale) / 2 - minX * scale,
+        x: (maxX - minX) * scale > rect.width ? 16 - minX * scale : (rect.width - (maxX - minX) * scale) / 2 - minX * scale,
         y: Math.max(12, (rect.height - (maxY - minY) * scale) / 2 - minY * scale),
       });
     }
@@ -1931,7 +2155,7 @@ export function App() {
       title: candidate.title, blobKey: candidate.blobKey, url: candidate.url,
       contentType: candidate.contentType, prompt: candidate.prompt, text: candidate.text ?? "",
       sourceUrl: candidate.sourceUrl, sourceLabel: candidate.sourceLabel,
-      status: "idle", ratio: "landscape", camera: "无", duration: 10, clips: [],
+      status: "idle", ratio: "landscape", camera: "无", clips: [],
     };
     knownIdsRef.current?.add(node.id);
     // 节点与候选已插入标记同一次 commit 保存，避免防抖保存被后续状态取代
@@ -2044,7 +2268,6 @@ export function App() {
           status: "idle",
           ratio: "landscape",
           camera: "无",
-          duration: 10,
           color: "#facc15",
           clips: [],
           blobKey: res.blobKey,
@@ -2069,7 +2292,7 @@ export function App() {
   const flushSave = useCallback(
     async (next: CanvasData) => {
       if (saveTimer.current) clearTimeout(saveTimer.current);
-      const res = await api.saveCanvas({ name: projectName, version: versionRef.current, canvas: next });
+      const res = await api.saveCanvas({ name: projectName, version: versionRef.current, projectId: projectIdRef.current || undefined, canvas: next });
       if (res.ok) {
         versionRef.current = res.version;
         dirtyRef.current = false;
@@ -2146,7 +2369,6 @@ export function App() {
         status: "idle",
         ratio: "landscape",
         camera: "无",
-        duration: 10,
         color: "#facc15",
         clips: [],
         blobKey: res.blobKey,
@@ -2344,7 +2566,7 @@ export function App() {
         prompt: finalPrompt.slice(0, 4000),
         promptDisplay: prompt,
         camera: cameraArg,
-        duration: Math.min(30, node.duration ?? 10),
+        duration: Math.min(30, node.duration ?? 30),
         resolution: node.resolution ?? "1080p",
         refFirst: await toRef(firstNode),
         refLast: await toRef(lastNode),
@@ -2511,7 +2733,7 @@ export function App() {
       status: "idle",
       ratio: "landscape",
       camera: "无",
-      duration: 10,
+      duration: 30,
       color: "#facc15",
       clips: [],
       genMode: "image",
@@ -2571,6 +2793,11 @@ export function App() {
 
   const onCanvasPointerDown = (e: React.PointerEvent) => {
     if ((e.target as HTMLElement).closest("[data-node-id], [data-ui]")) return;
+    // 手机上点画布空白：Agent 与节点编辑面板收起回小按钮，画布让出来操作
+    if (isNarrow) {
+      setAgentOpen(false);
+      setNodeEditorOverride(null);
+    }
     setContextMenu(null);
     setCreateMenu(null);
     setConnectMenu(null);
@@ -2689,7 +2916,7 @@ export function App() {
         const a = pts[0]; const b = pts[1];
         if (a && b && g.pinchDist && g.pinchScale) {
           const dist = Math.hypot(a.x - b.x, a.y - b.y);
-          const scale = Math.min(2.5, Math.max(0.2, (g.pinchScale * dist) / g.pinchDist));
+          const scale = Math.min(2.5, Math.max(0.05, (g.pinchScale * dist) / g.pinchDist));
           setView((v) => ({ ...v, scale }));
         }
       } else if (g.kind === "drag-node") {
@@ -2801,7 +3028,7 @@ export function App() {
     const cx = e.clientX - rect.left;
     const cy = e.clientY - rect.top;
     setView((v) => {
-      const scale = Math.min(2.5, Math.max(0.2, v.scale * (e.deltaY < 0 ? 1.1 : 0.9)));
+      const scale = Math.min(2.5, Math.max(0.05, v.scale * (e.deltaY < 0 ? 1.1 : 0.9)));
       const wx = (cx - v.x) / v.scale;
       const wy = (cy - v.y) / v.scale;
       return { scale, x: cx - wx * scale, y: cy - wy * scale };
@@ -2875,16 +3102,24 @@ export function App() {
     return () => window.removeEventListener("paste", onPaste);
   }, [uploadFiles, addNode]);
 
-  // 浮层统一行为：同一时间只开一个；点浮层外任意处全部关闭（Esc 由键盘处理统一关）。
-  // 浮层本体标记 data-popover、开关按钮标记 data-popover-toggle，这两处点击不触发关闭。
+  // 浮层统一行为：同一时间只开一个；点浮层外任意处，菜单类浮层关闭，
+  // 侧边面板收起为小按钮（不直接消失，再点小按钮展开；Esc 才彻底关闭）。
+  // 浮层本体标记 data-popover、开关按钮标记 data-popover-toggle，这两处点击不触发收起。
   const closeAllPopovers = useCallback(() => {
-    setPanel(null);
+    setPanelCollapsed(true);
     setMoreOpen(null);
     setContextMenu(null);
     setCreateMenu(null);
     setConnectMenu(null);
     setMergePanel(null);
     setRefMenuOpen(false);
+  }, []);
+
+  // 打开某个浮动面板（展开态）；所有直接打开面板的入口都走这里，
+  // 保证从收起态打开时一定是展开的，不会打开了还藏着。
+  const openPanel = useCallback((p: Exclude<Panel, null>) => {
+    setPanel(p);
+    setPanelCollapsed(false);
   }, []);
 
   const togglePanel = useCallback(
@@ -2895,9 +3130,15 @@ export function App() {
       setConnectMenu(null);
       setMergePanel(null);
       setRefMenuOpen(false);
-      setPanel((cur) => (cur === p ? null : p));
+      if (panel === p) {
+        // 同一个面板再点一次：在展开/收起之间切换（不彻底关闭，
+        // 收起后留小按钮，点小按钮或原入口再展开）
+        setPanelCollapsed((c) => !c);
+      } else {
+        openPanel(p);
+      }
     },
-    [],
+    [panel, openPanel],
   );
 
   useEffect(() => {
@@ -2923,6 +3164,10 @@ export function App() {
   const nodeById = useMemo(() => new Map(canvas.nodes.map((n) => [n.id, n])), [canvas.nodes]);
   const mediaNodes = canvas.nodes.filter((n) => n.url && (n.type === "image" || n.type === "video" || n.type === "audio"));
   const usageTotal = server?.usage.total ?? 0;
+  // 手机节点编辑展开期间暂时隐藏长视频横幅/分镜时间轴（含收起小按钮），
+  // 避免它们盖住编辑面板；收起编辑后自动回来。
+  const mobileNodeEditorOpen = isNarrow && selected.length === 1
+    && nodeEditorOverride?.id === selected[0] && nodeEditorOverride?.open === true;
   const providers: PublicProvider[] = server?.providers ?? [];
   const modelRoutes: ModelRoutePublic[] = server?.modelRoutes ?? [];
   const [presetBusyId, setPresetBusyId] = useState<string | null>(null);
@@ -2930,8 +3175,10 @@ export function App() {
   const [commandQuery, setCommandQuery] = useState("");
   const [resumeBusy, setResumeBusy] = useState(false);
   const [resumeConfirmOpen, setResumeConfirmOpen] = useState(false);
-  const [autoResumeConfirmOpen, setAutoResumeConfirmOpen] = useState(false);
-  const [timelineOpen, setTimelineOpen] = useState(true);
+  const [timelineOpenOverride, setTimelineOpenOverride] = useState<boolean | null>(null);
+  const timelineOpen = timelineOpenOverride ?? !isNarrow;
+  const [longVideoBannerOverride, setLongVideoBannerOverride] = useState<boolean | null>(null);
+  const longVideoBannerOpen = longVideoBannerOverride ?? !isNarrow;
   const [agentDraft, setAgentDraft] = useState<{ text: string; nonce: number } | null>(null);
   const [restoringVersion, setRestoringVersion] = useState(false);
   const [reordering, setReordering] = useState(false);
@@ -3034,8 +3281,8 @@ export function App() {
     { label: "视频", icon: Video, action: (at) => addNode("video", at) },
     { label: "音频", icon: AudioLines, action: (at) => addNode("audio", at) },
     { label: "生成配置", icon: Settings2, action: (at) => addNode("config", at) },
-    { label: "工具箱", icon: LayoutGrid, action: () => setPanel("toolbox") },
-    { label: "图层编辑", icon: Layers, action: () => setPanel("layers") },
+    { label: "工具箱", icon: LayoutGrid, action: () => openPanel("toolbox") },
+    { label: "图层编辑", icon: Layers, action: () => openPanel("layers") },
   ];
 
   if (stateQuery.isPending) {
@@ -3064,8 +3311,22 @@ export function App() {
   }
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-[#0a0a0b] text-zinc-100">
-      {/* ===== 顶部栏 ===== */}
+    <div className="relative flex h-dvh flex-col overflow-hidden bg-[#0a0a0b] text-zinc-100">
+      {/* ===== 顶部栏（手机默认收起为左上角小按钮，桌面默认展开） ===== */}
+      {!topBarOpen && (
+        <button
+          type="button"
+          data-ui
+          aria-expanded={false}
+          aria-label="展开顶栏"
+          title="展开顶栏（项目、搜索、额度）"
+          onClick={() => setTopBarOverride(true)}
+          className={`${COLLAPSE_PILL_CLASS} absolute left-2 top-2 z-40`}
+        >
+          <PanelTop size={14} /> 顶栏 <ChevronDown size={14} />
+        </button>
+      )}
+      {topBarOpen && (
       <header data-ui className="z-30 flex h-12 shrink-0 items-center gap-2 px-3 sm:gap-4 sm:px-4">
         <input
           aria-label="项目名称"
@@ -3165,17 +3426,20 @@ export function App() {
         </button>
         <button
           type="button"
-          aria-label="打开 Agent 面板"
-          onClick={() => setAgentOpen((o) => !o)}
-          className="rounded-full bg-[#1e1e20] p-2 text-zinc-200 hover:bg-zinc-800 lg:hidden"
+          aria-expanded={true}
+          aria-label="收起顶栏"
+          title="收起顶栏，只留小按钮"
+          onClick={() => setTopBarOverride(false)}
+          className={`${COLLAPSE_BTN_CLASS} shrink-0`}
         >
-          <MessageSquarePlus size={16} />
+          <ChevronUp size={14} /> <span className="hidden sm:inline">收起</span>
         </button>
       </header>
+      )}
 
       <div className="relative flex min-h-0 flex-1">
         {/* ===== 左侧功能模块 ===== */}
-        <nav data-ui aria-label="功能模块" className="z-20 flex shrink-0 items-start gap-1 px-2 pt-6 sm:px-3">
+        <nav data-ui aria-label="功能模块" className={`z-20 flex shrink-0 items-start gap-1 px-2 sm:px-3 ${topBarOpen ? "pt-6" : "pt-14"}`}>
           <div className="scroll-thin flex max-h-[calc(100dvh-5rem)] flex-col items-center gap-1 overflow-y-auto rounded-2xl bg-[#171718] p-1.5">
             {railItems.map((item) => (
               <button
@@ -3204,14 +3468,14 @@ export function App() {
               {moreOpen && (
                 <div data-ui data-popover className="fixed z-40 w-44 rounded-xl border border-zinc-800 bg-[#262628] p-1.5 shadow-2xl" style={{ left: moreOpen.x, top: Math.max(8, Math.min(moreOpen.y, window.innerHeight - 390)) }}>
                   {[
-                    { label: "预设画布", icon: LayoutTemplate, fn: () => setPanel("presets") },
-                    { label: "模型分类 / API", icon: Plug, fn: () => setPanel("providers") },
-                    { label: "图层编辑", icon: Layers, fn: () => setPanel("layers") },
-                    { label: "工具箱", icon: LayoutGrid, fn: () => setPanel("toolbox") },
+                    { label: "预设画布", icon: LayoutTemplate, fn: () => openPanel("presets") },
+                    { label: "模型分类 / API", icon: Plug, fn: () => openPanel("providers") },
+                    { label: "图层编辑", icon: Layers, fn: () => openPanel("layers") },
+                    { label: "工具箱", icon: LayoutGrid, fn: () => openPanel("toolbox") },
                     { label: "整理画布", icon: RotateCcw, fn: arrange },
-                    { label: "提示词库", icon: Sparkles, fn: () => setPanel("prompts") },
-                    { label: "项目管理", icon: FolderOpen, fn: () => setPanel("projects") },
-                    { label: "快捷键", icon: Keyboard, fn: () => setPanel("shortcuts") },
+                    { label: "提示词库", icon: Sparkles, fn: () => openPanel("prompts") },
+                    { label: "项目管理", icon: FolderOpen, fn: () => openPanel("projects") },
+                    { label: "快捷键", icon: Keyboard, fn: () => openPanel("shortcuts") },
                   ].map((m) => (
                     <button
                       key={m.label}
@@ -3285,11 +3549,13 @@ export function App() {
           className={`${canvas.background === "dots" ? "canvas-dots" : ""} relative min-w-0 flex-1 touch-none overflow-hidden`}
           style={{
             cursor: panning ? "grabbing" : spaceHeld || toolMode === "hand" ? "grab" : "default",
+            // 背景格距设 12px 下限：缩放很小时 26*scale 会小到 1-2px，
+            // 点阵糊成整片灰底、网格线消失，看起来像画布坏了。
             ...(canvas.background === "grid"
-              ? { backgroundColor: "#0a0a0b", backgroundImage: "linear-gradient(#232324 1px, transparent 1px), linear-gradient(90deg, #232324 1px, transparent 1px)", backgroundSize: `${26 * view.scale}px ${26 * view.scale}px`, backgroundPosition: `${view.x}px ${view.y}px` }
+              ? { backgroundColor: "#0a0a0b", backgroundImage: "linear-gradient(#232324 1px, transparent 1px), linear-gradient(90deg, #232324 1px, transparent 1px)", backgroundSize: `${Math.max(12, 26 * view.scale)}px ${Math.max(12, 26 * view.scale)}px`, backgroundPosition: `${view.x}px ${view.y}px` }
               : canvas.background === "blank"
                 ? { backgroundColor: "#0a0a0b" }
-                : { backgroundSize: `${26 * view.scale}px ${26 * view.scale}px`, backgroundPosition: `${view.x}px ${view.y}px` }),
+                : { backgroundSize: `${Math.max(12, 26 * view.scale)}px ${Math.max(12, 26 * view.scale)}px`, backgroundPosition: `${view.x}px ${view.y}px` }),
           }}
           onPointerDownCapture={onMiddlePanPointerDownCapture}
           onMouseDownCapture={(e) => { if (e.button === 1) e.preventDefault(); }}
@@ -3348,15 +3614,15 @@ export function App() {
                       >
                         <title>点击选中连线，Delete 删除</title>
                       </path>
-                      <path d={d} fill="none" stroke={isSelEdge ? "#f87171" : relatedIds && (selected.includes(edge.from) || selected.includes(edge.to)) ? "#f5c518" : "#3b82f6"} strokeWidth={(isSelEdge ? 3.4 : 2) / view.scale + 0.6} opacity={relatedIds && !(selected.includes(edge.from) || selected.includes(edge.to)) && !isSelEdge ? 0.25 : 0.95} />
-                      <circle cx={nodeById.get(edge.to)?.x ?? 0} cy={(nodeById.get(edge.to)?.y ?? 0) + 60} r={4} fill={isSelEdge ? "#f87171" : "#3b82f6"} />
+                      <path d={d} fill="none" stroke={isSelEdge ? "#f87171" : relatedIds && (selected.includes(edge.from) || selected.includes(edge.to)) ? "#f5c518" : "#60a5fa"} strokeWidth={(isSelEdge ? 3.6 : 2.4) / view.scale + 0.6} opacity={relatedIds && !(selected.includes(edge.from) || selected.includes(edge.to)) && !isSelEdge ? 0.3 : 0.95} />
+                      <circle cx={nodeById.get(edge.to)?.x ?? 0} cy={(nodeById.get(edge.to)?.y ?? 0) + 60} r={Math.min(18, Math.max(4, 3.2 / view.scale))} fill={isSelEdge ? "#f87171" : "#60a5fa"} />
                     </g>
                   );
                 })}
                 {connectLine && nodeById.get(connectLine.fromId) && (
                   <path
                     d={`M ${(nodeById.get(connectLine.fromId)?.x ?? 0) + (nodeById.get(connectLine.fromId)?.w ?? 0)} ${(nodeById.get(connectLine.fromId)?.y ?? 0) + 60} L ${connectLine.x} ${connectLine.y}`}
-                    fill="none" stroke="#f5c518" strokeWidth={2} strokeDasharray="6 4"
+                    fill="none" stroke="#f5c518" strokeWidth={2.4 / view.scale} strokeDasharray={`${6 / view.scale} ${4 / view.scale}`}
                   />
                 )}
               </svg>
@@ -3381,6 +3647,18 @@ export function App() {
                 edges={canvas.edges}
                 selected={selected.includes(node.id)}
                 expanded={selected.length === 1 && selected[0] === node.id}
+                editorOpen={nodeEditorOverride?.id === node.id ? nodeEditorOverride.open : !isNarrow}
+                compactEditor={isNarrow}
+                viewScale={view.scale}
+                onToggleEditor={() => {
+                  const nextOpen = !(nodeEditorOverride?.id === node.id ? nodeEditorOverride.open : !isNarrow);
+                  setNodeEditorOverride({ id: node.id, open: nextOpen });
+                  // 手机展开编辑时顺手收起横幅/时间轴，避免它们盖住编辑面板
+                  if (nextOpen && isNarrow) {
+                    setTimelineOpenOverride(false);
+                    setLongVideoBannerOverride(false);
+                  }
+                }}
                 viewSig={`${view.x}|${view.y}|${view.scale}`}
                 onPointerDown={onNodePointerDown}
                 onPortPointerDown={onPortPointerDown}
@@ -3399,7 +3677,7 @@ export function App() {
                   else if (node.type === "config") batchGenerate.mutate(museNode);
                   else showNotice("已把本节点切到 Muse 原生，点上方生成按钮重试（音频 Muse 原生暂不支持生成）");
                 }}
-                onOpenProviders={() => setPanel("providers")}
+                onOpenProviders={() => openPanel("providers")}
                 onUpload={() => { replaceTargetRef.current = node.id; fileInputRef.current?.click(); }}
                 generating={generateImage.isPending || requestVideo.isPending || aiText.isPending || batchGenerate.isPending || generateAudio.isPending}
                 dimmed={relatedIds !== null && !relatedIds.has(node.id)}
@@ -3496,7 +3774,7 @@ export function App() {
             </div>
           )}
 
-          {canvas.longVideoProject && (canvas.longVideoProject.status !== "complete" || canvas.longVideoProject.seamReport) && canvas.longVideoProject.segmentNodeIds.length > 0 && (() => {
+          {!mobileNodeEditorOpen && canvas.longVideoProject && (canvas.longVideoProject.status !== "complete" || canvas.longVideoProject.seamReport) && canvas.longVideoProject.segmentNodeIds.length > 0 && (() => {
             const lvp = canvas.longVideoProject;
             const guard = server?.quotaGuard;
             const done = lvp.segmentNodeIds.filter((id) => nodeById.get(id)?.blobKey).length;
@@ -3541,7 +3819,6 @@ export function App() {
               try {
                 const res = await api.setAutoResume({ enabled, confirm: enabled });
                 showNotice(res.message);
-                setAutoResumeConfirmOpen(false);
                 await queryClient.invalidateQueries({ queryKey: ["state"] });
               } catch (e) {
                 showNotice(e instanceof Error ? e.message : "额度防护开关设置失败");
@@ -3560,9 +3837,53 @@ export function App() {
                   : guard?.autoResumeEnabled
                     ? "自动续跑已开启"
                     : lvp.status;
+            if (!longVideoBannerOpen) {
+              return (
+                <button
+                  type="button"
+                  data-ui
+                  aria-expanded={false}
+                  aria-label="展开长视频任务链"
+                  title="展开长视频任务链详情"
+                  onClick={() => setLongVideoBannerOverride(true)}
+                  className={`${COLLAPSE_PILL_CLASS} absolute left-3 z-20 max-w-[calc(100%-1.5rem)] ${topBarOpen ? "top-3" : "top-14"}`}
+                >
+                  <Clapperboard size={14} className="shrink-0 text-[#f5c518]" />
+                  <span className="truncate">长视频 {done}/{total} 段 · {statusLabel} · 自动续跑{guard?.autoResumeEnabled ? "开" : "关"}</span>
+                  <ChevronDown size={14} className="shrink-0" /> 展开
+                </button>
+              );
+            }
             return (
-              <div data-ui className="absolute left-3 top-3 z-20 w-[min(360px,calc(100%-1.5rem))] rounded-2xl border border-zinc-800 bg-[#1e1e20]/95 p-3 shadow-2xl">
-                <p className="text-sm font-medium text-zinc-100">长视频任务链 · {done}/{total} 段已完成</p>
+              <div data-ui className={`scroll-thin absolute left-3 z-20 max-h-[calc(100%-5rem)] w-[min(360px,calc(100%-1.5rem))] overflow-y-auto rounded-2xl border border-zinc-800 bg-[#1e1e20]/95 p-3 shadow-2xl ${topBarOpen ? "top-3" : "top-14"}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="min-w-0 text-sm font-medium text-zinc-100">长视频任务链 · {done}/{total} 段已完成</p>
+                  <button
+                    type="button"
+                    aria-expanded={true}
+                    aria-label="收起长视频任务链"
+                    title="收起长视频任务链，只留小按钮"
+                    onClick={() => setLongVideoBannerOverride(false)}
+                    className={COLLAPSE_BTN_CLASS}
+                  >
+                    <ChevronUp size={14} /> 收起
+                  </button>
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${guard?.autoResumeEnabled ? "bg-[#f5c518] text-zinc-900" : "bg-zinc-800 text-zinc-300"}`}>
+                    自动续跑：{guard?.autoResumeEnabled ? "开启（默认）" : "已关闭"}
+                  </span>
+                  <span className="text-[11px] text-zinc-400">阶段：{GEN_STAGE_LABEL[chainStage]} · {done}/{total} 段</span>
+                  <button
+                    type="button"
+                    disabled={resumeBusy}
+                    aria-pressed={Boolean(guard?.autoResumeEnabled)}
+                    onClick={() => void setAutoResume(!guard?.autoResumeEnabled)}
+                    className="rounded-full bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
+                  >
+                    {guard?.autoResumeEnabled ? "一键关闭并暂停" : "一键开启"}
+                  </button>
+                </div>
                 <p className="mt-1 text-xs leading-relaxed text-zinc-300">
                   {guard?.modeLabel ?? (lvp.mode === "continuous" ? "连贯模式（一镜到底式·末帧接力）" : "分镜模式（每段独立首帧·切镜衔接）")}
                   {lvp.modeNote ? ` · ${lvp.modeNote}` : ""}
@@ -3571,7 +3892,7 @@ export function App() {
                   严格顺序：①全部角色三视图成功 → ②{lvp.mode === "continuous" ? "第 1 段首帧/后续真实末帧接力" : "各段首帧图（带三视图参考）"} → ③逐段视频 → ④合成；前一步失败会暂停后面，不抢跑。
                 </p>
                 <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                  {statusLabel}{lvp.note && !guard?.needsConfirm && !guard?.frozen ? ` · ${lvp.note}` : ""}
+                  {statusLabel}{lvp.note ? ` · ${lvp.note}` : ""}
                 </p>
                 {guard?.gateMessage && (
                   <p className="mt-1.5 rounded-lg border border-red-400/30 bg-red-400/10 px-2.5 py-1.5 text-xs leading-relaxed text-red-100" role="alert">
@@ -3608,7 +3929,7 @@ export function App() {
                 {pending > 0 && (
                   <p className="mt-1.5 rounded-lg bg-zinc-800/70 px-2.5 py-1.5 text-xs leading-relaxed text-zinc-200">
                     额度防护：还剩 {pending} 段，本批 {batchCount} 段走{guard?.videoRouteLabel ?? "Muse 原生"}，预计 Muse 消耗 <span className="font-mono font-semibold text-[#f5c518]">✦{batchCost}</span>{guard?.videoRouteIsApi ? "（第三方消耗服务商自己的额度）" : "（Muse 原生生视频 ✦60/段）"}。
-                    {guard?.autoResumeEnabled ? "自动续跑已开启，打开画布会自动接力。" : "打开/刷新画布不会自动生成，确认后才生成。"}
+                    {guard?.autoResumeEnabled ? "自动续跑开启（默认）：本批确认/代批后打开画布自动逐段接力，不用逐次点击；未授权批次不会擅自生成。" : "自动续跑已关闭：确认后才生成，未发起段授权已撤销。"}
                     {pending > batchCount && (
                       <> 全部 {pending} 段预计 Muse 消耗 <span className="font-mono font-semibold text-[#f5c518]">✦{guard?.estimatedTotalCost ?? pending * 60}</span>{guard?.videoRouteIsApi ? `（第三方 API ${pending} 次，失败自动重试时最多 ${pending * 2} 次）` : ""}，合成不耗生成额度。</>
                     )}
@@ -3622,17 +3943,6 @@ export function App() {
                         {resumeBusy ? "发起中…" : `确认生成本批（预计 ✦${batchCost}）`}
                       </button>
                       <button type="button" disabled={resumeBusy} onClick={() => setResumeConfirmOpen(false)} className="rounded-full bg-zinc-800 px-3 py-1.5 text-xs text-zinc-100 hover:bg-zinc-700 disabled:opacity-50">取消</button>
-                    </div>
-                  </div>
-                )}
-                {autoResumeConfirmOpen && (
-                  <div className="mt-2 rounded-lg border border-[#f5c518]/40 bg-[#f5c518]/10 px-2.5 py-2 text-xs leading-relaxed text-zinc-100">
-                    开启后，打开/刷新画布会自动续跑未完成长视频（同批最多 6 段，视频渠道 {guard?.videoRouteLabel ?? "Muse 原生"}，本批预计 Muse 消耗 ✦{batchCost}），不再逐批确认。随时可关闭并暂停。
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      <button type="button" disabled={resumeBusy} onClick={() => void setAutoResume(true)} className="rounded-full bg-[#f5c518] px-3 py-1.5 text-xs font-semibold text-zinc-900 hover:bg-[#ffd83d] disabled:opacity-50">
-                        {resumeBusy ? "开启中…" : "确认开启自动续跑"}
-                      </button>
-                      <button type="button" disabled={resumeBusy} onClick={() => setAutoResumeConfirmOpen(false)} className="rounded-full bg-zinc-800 px-3 py-1.5 text-xs text-zinc-100 hover:bg-zinc-700 disabled:opacity-50">取消</button>
                     </div>
                   </div>
                 )}
@@ -3650,8 +3960,8 @@ export function App() {
                       关闭自动续跑并暂停
                     </button>
                   ) : (
-                    <button type="button" disabled={resumeBusy} onClick={() => setAutoResumeConfirmOpen(true)} className="rounded-full bg-zinc-800 px-3 py-1.5 text-xs text-zinc-100 hover:bg-zinc-700 disabled:opacity-50">
-                      开启自动续跑…
+                    <button type="button" disabled={resumeBusy} onClick={() => void setAutoResume(true)} className="rounded-full bg-zinc-800 px-3 py-1.5 text-xs text-zinc-100 hover:bg-zinc-700 disabled:opacity-50">
+                      开启自动续跑
                     </button>
                   )}
                 </div>
@@ -3659,7 +3969,7 @@ export function App() {
             );
           })()}
 
-          {canvas.longVideoProject && canvas.longVideoProject.segmentNodeIds.length > 0 && (
+          {!mobileNodeEditorOpen && canvas.longVideoProject && canvas.longVideoProject.segmentNodeIds.length > 0 && (
             <StoryboardTimeline
               title={canvas.longVideoProject.title}
               segments={canvas.longVideoProject.segmentNodeIds
@@ -3669,7 +3979,8 @@ export function App() {
                 ? nodeById.get(canvas.longVideoProject.mergedNodeId)
                 : undefined}
               open={timelineOpen}
-              onToggle={() => setTimelineOpen((o) => !o)}
+              bottomBarOpen={bottomBarOpen}
+              onToggle={() => setTimelineOpenOverride(!timelineOpen)}
               onLocate={locateNode}
               onReorder={(ids) => void reorderSegments(ids)}
               reordering={reordering}
@@ -3941,7 +4252,7 @@ export function App() {
               <div className="my-1.5 h-px bg-zinc-700" />
               <button
                 type="button"
-                onClick={() => { pendingInsertRef.current = { x: contextMenu.wx, y: contextMenu.wy }; setPanel("assets"); setContextMenu(null); }}
+                onClick={() => { pendingInsertRef.current = { x: contextMenu.wx, y: contextMenu.wy }; openPanel("assets"); setContextMenu(null); }}
                 className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm text-zinc-100 hover:bg-zinc-700"
               >
                 <FolderOpen size={16} className="text-zinc-400" /> 从资产库选择
@@ -3984,7 +4295,7 @@ export function App() {
                 type="button"
                 role="menuitem"
                 aria-label="从资产库选择"
-                onClick={() => { pendingInsertRef.current = { x: createMenu.wx, y: createMenu.wy }; setPanel("assets"); setCreateMenu(null); }}
+                onClick={() => { pendingInsertRef.current = { x: createMenu.wx, y: createMenu.wy }; openPanel("assets"); setCreateMenu(null); }}
                 className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm text-zinc-100 hover:bg-zinc-700"
               >
                 <FolderOpen size={16} className="text-zinc-400" /> 从资产库选择
@@ -4094,11 +4405,35 @@ export function App() {
             </div>
           )}
 
-          {/* 左下视图控制 */}
+          {/* 左下视图控制（手机默认收起为小按钮，桌面默认展开，均可收起/展开） */}
           <div data-ui className="absolute bottom-safe-offset-3 left-3 z-20 flex max-w-[calc(100%-1.5rem)] flex-col gap-2">
-            {showMinimap && (
+            {hideEdges && (
+              <button
+                type="button"
+                aria-label="连线已隐藏，点击显示连线"
+                title="连线已隐藏，点击显示"
+                onClick={() => setHideEdges(false)}
+                className="flex items-center gap-1.5 self-start rounded-full border border-[#f5c518]/60 bg-[#1e1e20] px-3 py-1.5 text-xs font-medium text-[#f5c518] shadow-lg"
+              >
+                <EyeOff size={14} /> 连线已隐藏 · 点击显示
+              </button>
+            )}
+            {showMinimap && bottomBarOpen && (
               <Minimap nodes={canvas.nodes} onJump={(node) => locateNode(node)} />
             )}
+            {!bottomBarOpen && (
+              <button
+                type="button"
+                aria-expanded={false}
+                aria-label="展开底部控制条"
+                title="展开底部控制条（选择/抓手、撤销、缩放）"
+                onClick={() => setBottomBarOverride(true)}
+                className={COLLAPSE_PILL_CLASS}
+              >
+                <PanelBottom size={14} /> 视图控制 <span className="font-mono text-zinc-400">{Math.round(view.scale * 100)}%</span> <ChevronUp size={14} />
+              </button>
+            )}
+            {bottomBarOpen && (
             <div className="flex max-w-full flex-wrap items-center gap-0.5 rounded-xl border border-zinc-800 bg-[#1e1e20] px-1.5 py-1">
               <button
                 type="button"
@@ -4128,13 +4463,13 @@ export function App() {
                 <Redo2 size={15} />
               </button>
               <div className="mx-0.5 h-4 w-px bg-zinc-700" />
-              <button type="button" aria-label="适应视图" title="适应视图（F）：把全部节点收进屏幕" onClick={() => fitToContent(canvas.nodes)} className="rounded-lg p-1.5 text-zinc-300 hover:bg-zinc-700">
+              <button type="button" aria-label="适应视图" title="适应视图（F）：缩放至看清节点与连线（桌面收进全部节点，手机锚定工作流起点）" onClick={() => fitToContent(canvas.nodes)} className="rounded-lg p-1.5 text-zinc-300 hover:bg-zinc-700">
                 <Maximize2 size={15} />
               </button>
               <button type="button" aria-label="重置视图" title="重置视图" onClick={() => setView({ x: 40, y: 20, scale: 1 })} className="rounded-lg p-1.5 text-zinc-300 hover:bg-zinc-700">
                 <LocateFixed size={15} />
               </button>
-              <button type="button" aria-label={hideEdges ? "显示连线" : "隐藏连线"} title={hideEdges ? "显示连线" : "隐藏连线"} onClick={() => setHideEdges((h) => !h)} className="rounded-lg p-1.5 text-zinc-300 hover:bg-zinc-700">
+              <button type="button" aria-label={hideEdges ? "显示连线" : "隐藏连线"} aria-pressed={hideEdges} title={hideEdges ? "连线已隐藏，点击显示" : "隐藏连线"} onClick={() => setHideEdges((h) => !h)} className={`rounded-lg p-1.5 hover:bg-zinc-700 ${hideEdges ? "bg-[#f5c518]/20 text-[#f5c518]" : "text-zinc-300"}`}>
                 {hideEdges ? <EyeOff size={15} /> : <Eye size={15} />}
               </button>
               <button type="button" aria-label="整理画布" title="整理画布" onClick={arrange} className="rounded-lg p-1.5 text-zinc-300 hover:bg-zinc-700">
@@ -4152,21 +4487,49 @@ export function App() {
                 <Layers size={15} />
               </button>
               <input
-                type="range" aria-label="缩放滑杆" min={20} max={250} value={Math.round(view.scale * 100)}
+                type="range" aria-label="缩放滑杆" min={5} max={250} value={Math.round(view.scale * 100)}
                 onChange={(e) => setView((v) => ({ ...v, scale: Number(e.target.value) / 100 }))}
                 className="hidden w-20 accent-zinc-400 sm:block"
               />
-              <button type="button" aria-label="缩小" onClick={() => setView((v) => ({ ...v, scale: Math.max(0.2, v.scale * 0.85) }))} className="rounded-lg px-1.5 py-1 text-sm text-zinc-300 hover:bg-zinc-700">−</button>
+              <button type="button" aria-label="缩小" onClick={() => setView((v) => ({ ...v, scale: Math.max(0.05, v.scale * 0.85) }))} className="rounded-lg px-1.5 py-1 text-sm text-zinc-300 hover:bg-zinc-700">−</button>
               <span className="w-11 text-center font-mono text-xs text-zinc-400">{Math.round(view.scale * 100)}%</span>
               <button type="button" aria-label="放大" onClick={() => setView((v) => ({ ...v, scale: Math.min(2.5, v.scale * 1.18) }))} className="rounded-lg px-1.5 py-1 text-sm text-zinc-300 hover:bg-zinc-700">+</button>
+              <div className="mx-0.5 h-4 w-px bg-zinc-700" />
+              <button
+                type="button"
+                aria-expanded={true}
+                aria-label="收起底部控制条"
+                title="收起底部控制条，只留小按钮"
+                onClick={() => setBottomBarOverride(false)}
+                className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-zinc-300 hover:bg-zinc-700"
+              >
+                <ChevronDown size={14} /> 收起
+              </button>
             </div>
+            )}
           </div>
         </main>
 
-        {/* ===== 浮动面板（资产/搜索/历史/用量/工具箱/图层） ===== */}
-        {panel && (
+        {/* ===== 浮动面板（资产/提示词/预设/模型API/历史等，收起后留小按钮） ===== */}
+        {panel && panelCollapsed && (
+          <button
+            type="button"
+            data-ui
+            data-popover-toggle
+            aria-expanded={false}
+            aria-label={`展开${PANEL_TITLES[panel]}面板`}
+            title={`展开${PANEL_TITLES[panel]}面板`}
+            onClick={() => setPanelCollapsed(false)}
+            className={`${COLLAPSE_PILL_CLASS} absolute left-16 z-30 sm:left-40 ${topBarOpen ? "top-14" : "top-24"}`}
+          >
+            {PANEL_TITLES[panel]} <ChevronRight size={14} /> 展开
+          </button>
+        )}
+        {panel && !panelCollapsed && (
           <SidePanel
             panel={panel}
+            topBarOpen={topBarOpen}
+            onCollapse={() => setPanelCollapsed(true)}
             canvas={canvas}
             mediaNodes={mediaNodes}
             usage={server?.usage}
@@ -4244,7 +4607,20 @@ export function App() {
           />
         )}
 
-        {/* ===== 右侧 Agent ===== */}
+        {/* ===== 右侧 Agent（手机默认收起为右上角小按钮，桌面默认展开） ===== */}
+        {!agentOpen && (
+          <button
+            type="button"
+            data-ui
+            aria-expanded={false}
+            aria-label="展开 Agent 面板"
+            title="展开 Agent 面板"
+            onClick={() => setAgentOpen(true)}
+            className={`${COLLAPSE_PILL_CLASS} absolute right-3 top-3 z-30`}
+          >
+            <PanelRight size={14} /> Agent <ChevronLeft size={14} /> 展开
+          </button>
+        )}
         <AgentPanel
           open={agentOpen}
           onClose={() => setAgentOpen(false)}
@@ -4259,6 +4635,7 @@ export function App() {
           materialCandidates={canvas.materialCandidates}
           materialQuery={canvas.materialQuery}
           draftPrompt={agentDraft}
+          preferredSessionId={canvas.longVideoProject?.sessionId}
           onInsertTextNode={(text) => { addNode("text", undefined, { text, title: text.slice(0, 24) || "Agent 文本" }); showNotice("已插入画布文本节点"); }}
           onPasteImage={(file) => void uploadFiles([file])}
         />
@@ -4312,8 +4689,8 @@ export function App() {
             try {
               const parsed = JSON.parse(await file.text()) as { name?: string; canvas?: CanvasData };
               if (!parsed.canvas || !Array.isArray(parsed.canvas.nodes)) throw new Error("不是有效的画布 JSON");
-              const res = await api.createProject({ imported: true, name: (parsed.name ?? file.name.replace(/\.json$/, "")).slice(0, 80) || "导入项目", canvas: { ...parsed.canvas, edges: Array.isArray(parsed.canvas.edges) ? parsed.canvas.edges : [], presets: parsed.canvas.presets ?? [], skills: parsed.canvas.skills ?? [], background: parsed.canvas.background ?? "dots", materialCandidates: parsed.canvas.materialCandidates ?? [], materialQuery: parsed.canvas.materialQuery ?? "", sessionStates: parsed.canvas.sessionStates ?? [], promptFavorites: parsed.canvas.promptFavorites ?? [], quotaGuard: { autoResumeEnabled: false, frozen: true } } });
-              if (res.ok) { versionRef.current = 0; dirtyRef.current = false; await queryClient.invalidateQueries({ queryKey: ["state"] }); showNotice(res.quotaFrozen ? "项目已导入并切换：自动续跑已冻结，确认预计消耗后才生成" : "项目已导入并切换（自动续跑默认关闭）"); }
+              const res = await api.createProject({ imported: true, name: (parsed.name ?? file.name.replace(/\.json$/, "")).slice(0, 80) || "导入项目", canvas: { ...parsed.canvas, edges: Array.isArray(parsed.canvas.edges) ? parsed.canvas.edges : [], presets: parsed.canvas.presets ?? [], skills: parsed.canvas.skills ?? [], background: parsed.canvas.background ?? "dots", materialCandidates: parsed.canvas.materialCandidates ?? [], materialQuery: parsed.canvas.materialQuery ?? "", sessionStates: parsed.canvas.sessionStates ?? [], promptFavorites: parsed.canvas.promptFavorites ?? [], quotaGuard: { autoResumeEnabled: true, autoResumeExplicit: false, autoResumeUpdatedAt: 0, frozen: true } } });
+              if (res.ok) { versionRef.current = 0; dirtyRef.current = false; await queryClient.invalidateQueries({ queryKey: ["state"] }); showNotice(res.quotaFrozen ? "项目已导入并切换：自动续跑已冻结，确认预计消耗后才生成" : "项目已导入并切换（自动续跑默认开启、未授权批次仍需确认）"); }
             } catch (err) {
               showNotice(err instanceof Error ? err.message : "导入失败");
             }
@@ -4325,7 +4702,7 @@ export function App() {
           { label: "打开预设画布", hint: "25 个工作流预设", fn: () => togglePanel("presets") },
           { label: "新建图片节点", hint: "画布中心", fn: () => addNode("image") },
           { label: "新建文本节点", hint: "剧本/分镜/设定", fn: () => addNode("text") },
-          { label: "新建视频节点", hint: "约 10 秒/条", fn: () => addNode("video") },
+          { label: "新建视频节点", hint: "单段最长 30 秒 · 默认 30 秒", fn: () => addNode("video") },
           { label: "新建生成配置节点", hint: "批量生图/文本", fn: () => addNode("config") },
           { label: "新建音频节点", hint: "配音/BGM 说明", fn: () => addNode("audio") },
           { label: "上传本地文件", hint: "图片/视频/音频", fn: () => { replaceTargetRef.current = null; fileInputRef.current?.click(); } },
@@ -4616,16 +4993,13 @@ function VideoFrame(props: { node: CanvasNode; expanded: boolean; onAspect: (a: 
           }}
           onError={handleVideoError}
         />
-      ) : node.posterUrl ? (
-        <img
+      ) : node.posterUrl || node.posterBlobKey ? (
+        <RobustMediaImage
           src={node.posterUrl}
+          blobKey={node.posterBlobKey}
+          contentType="image/jpeg"
           alt={node.title}
-          draggable={false}
-          className="h-full w-full object-cover"
-          onLoad={(e) => {
-            const img = e.currentTarget;
-            if (img.naturalWidth && img.naturalHeight) props.onAspect(img.naturalWidth / img.naturalHeight);
-          }}
+          onAspect={props.onAspect}
         />
       ) : (
         <span className="absolute inset-0 flex items-center justify-center bg-[#141415]">
@@ -4689,6 +5063,12 @@ function NodeCard(props: {
   edges: CanvasEdge[];
   selected: boolean;
   expanded: boolean;
+  // 编辑面板展开态：手机默认收起（只留「展开编辑」小按钮）、桌面默认展开，
+  // 均可点按钮切换；compactEditor 时面板按屏幕尺寸反缩放，不随画布缩放变小。
+  editorOpen: boolean;
+  compactEditor: boolean;
+  viewScale: number;
+  onToggleEditor: () => void;
   viewSig: string;
   generating: boolean;
   onPointerDown: (e: React.PointerEvent, node: CanvasNode) => void;
@@ -4724,6 +5104,9 @@ function NodeCard(props: {
   const Icon = meta.icon;
   const isGenerating = node.status === "generating";
   const expanded = props.expanded;
+  const showEditor = expanded && props.editorOpen;
+  // 手机上编辑浮层反缩放回屏幕尺寸：画布 fit 到 16% 时面板文字/按钮仍可读可点
+  const editorCounterScale = props.compactEditor ? 1 / Math.max(0.05, props.viewScale) : 1;
 
   const rootRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -4737,7 +5120,7 @@ function NodeCard(props: {
   // 展开的工具条/面板贴近视口边缘时自动收进可见区：水平平移让面板不出左右界，
   // 节点下方空间不足且上方更宽裕时把面板翻到节点上方（工具条随之换到下方）。
   useLayoutEffect(() => {
-    if (!expanded) {
+    if (!showEditor) {
       setAdj((p) => (p.shift === 0 && !p.above ? p : { shift: 0, above: false }));
       return;
     }
@@ -4747,17 +5130,26 @@ function NodeCard(props: {
     const rr = root.getBoundingClientRect();
     const pr = panel.getBoundingClientRect();
     const scale = rr.width / Math.max(1, node.w) || 1;
-    const fitW = Math.min(560, Math.max(300, (window.innerWidth - 16) / scale));
+    // 面板在画布区（main）内渲染、会被其 overflow 裁切，钳制范围以画布区
+    // 为准而不是整个窗口，否则手机上左半截会被左侧工具栏挡住。
+    const mainRect = root.closest("main")?.getBoundingClientRect();
+    const boundLeft = mainRect?.left ?? 0;
+    const boundRight = mainRect?.right ?? window.innerWidth;
+    // 手机反缩放模式下面板宽高直接用屏幕像素（transform 再放大回屏幕尺寸）；
+    // 桌面保持画布坐标换算。两种模式都封顶不超画布区、内部滚动。
+    const fitW = props.compactEditor
+      ? Math.min(560, Math.max(260, boundRight - boundLeft - 16))
+      : Math.min(560, Math.max(300, (boundRight - boundLeft - 16) / scale));
     setPanelW((p) => (Math.abs(p - fitW) < 1 ? p : Math.round(fitW)));
-    // 窄屏/矮屏：面板高度封顶为视口可用高（换算回画布坐标）并内部滚动，
-    // 避免生成按钮被屏幕底边或底部控制条裁掉点不到。
-    const fitH = Math.max(240, (window.innerHeight - 96) / scale);
+    const fitH = props.compactEditor
+      ? Math.max(240, Math.min(640, window.innerHeight - 120))
+      : Math.max(240, (window.innerHeight - 96) / scale);
     setPanelMaxH((p) => (Math.abs(p - fitH) < 1 ? p : Math.round(fitH)));
     const baseCenter = rr.left + rr.width / 2;
     const half = pr.width / 2;
     let clamped = baseCenter + adj.shift * scale;
-    if (clamped - half < 8) clamped = half + 8;
-    if (clamped + half > window.innerWidth - 8) clamped = window.innerWidth - 8 - half;
+    if (clamped - half < boundLeft + 8) clamped = boundLeft + half + 8;
+    if (clamped + half > boundRight - 8) clamped = boundRight - 8 - half;
     const shift = (clamped - baseCenter) / scale;
     const above = window.innerHeight - rr.bottom < pr.height + 16 && rr.top > window.innerHeight - rr.bottom;
     setAdj((p) => (Math.abs(p.shift - shift) < 0.5 && p.above === above ? p : { shift, above }));
@@ -4889,7 +5281,7 @@ function NodeCard(props: {
       {/* 标题行：常态小字标题；展开后可直接改名 */}
       <div className="flex h-6 cursor-grab items-center gap-1.5 px-0.5 active:cursor-grabbing">
         <Icon size={13} className="shrink-0 text-zinc-500" />
-        {expanded ? (
+        {showEditor ? (
           <input
             aria-label="节点名称"
             {...FIELDS.saveCanvas.canvas.nodes.title}
@@ -4908,17 +5300,14 @@ function NodeCard(props: {
       {/* ===== 常态内容：只有缩略图 / 内容摘要 ===== */}
       {node.type === "image" && (
         <div className={`relative overflow-hidden rounded-xl bg-[#141415] ${frameRing}`} style={{ aspectRatio: String(mediaAspect) }}>
-          {node.url ? (
+          {node.url || node.blobKey ? (
             <>
-              <img
+              <RobustMediaImage
                 src={node.url}
+                blobKey={node.blobKey}
+                contentType={node.contentType}
                 alt={node.title}
-                className="h-full w-full object-cover"
-                draggable={false}
-                onLoad={(e) => {
-                  const img = e.currentTarget;
-                  if (img.naturalWidth && img.naturalHeight) setAspect(img.naturalWidth / img.naturalHeight);
-                }}
+                onAspect={setAspect}
               />
               {node.overlay && (
                 <span className="absolute bottom-2 left-0 right-0 text-center text-lg font-bold text-white [text-shadow:0_1px_6px_rgba(0,0,0,0.9)]">
@@ -4940,18 +5329,15 @@ function NodeCard(props: {
         <div className={`relative overflow-hidden rounded-xl bg-[#141415] ${frameRing}`} style={{ aspectRatio: String(mediaAspect) }}>
           {node.url ? (
             <>
-              {node.posterUrl && !expanded ? (
-                // 常态优先渲染服务端海报帧（静态图，必出画面）；展开后换成
-                // 真正的 <video> 播放器（带 controls 与 poster）。
-                <img
+              {(node.posterUrl || node.posterBlobKey) && !expanded ? (
+                // 常态优先渲染服务端海报帧；直连失败自动走分块通道。
+                // 展开后换成真正的 <video> 播放器（带 controls 与 poster）。
+                <RobustMediaImage
                   src={node.posterUrl}
+                  blobKey={node.posterBlobKey}
+                  contentType="image/jpeg"
                   alt={node.title}
-                  draggable={false}
-                  className="h-full w-full object-cover"
-                  onLoad={(e) => {
-                    const img = e.currentTarget;
-                    if (img.naturalWidth && img.naturalHeight) setAspect(img.naturalWidth / img.naturalHeight);
-                  }}
+                  onAspect={setAspect}
                 />
               ) : (
                 <VideoFrame node={node} expanded={expanded} onAspect={setAspect} />
@@ -5034,12 +5420,39 @@ function NodeCard(props: {
         />
       )}
 
+      {/* ===== 编辑面板收起态：只留一颗展开小按钮（手机默认、桌面手动收起后） ===== */}
+      {expanded && !showEditor && (
+        <button
+          type="button"
+          data-ui
+          aria-expanded={false}
+          aria-label="展开节点编辑"
+          title={`展开「${node.title}」的编辑面板`}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => { e.stopPropagation(); props.onToggleEditor(); }}
+          className={`${COLLAPSE_PILL_CLASS} absolute left-1/2 top-full z-40 whitespace-nowrap`}
+          style={{
+            transform: `translateX(-50%) scale(${editorCounterScale})`,
+            transformOrigin: "50% 0",
+            marginTop: 8 * editorCounterScale,
+          }}
+        >
+          <Maximize2 size={14} /> 展开编辑 <ChevronDown size={14} />
+        </button>
+      )}
+
       {/* ===== 选中浮层：上方工具条 ===== */}
-      {expanded && (
+      {showEditor && (
         <div
           onPointerDown={(e) => e.stopPropagation()}
-          className={`absolute left-1/2 z-40 flex max-w-[calc(100vw-1rem)] flex-wrap items-center justify-center gap-0.5 rounded-2xl border border-zinc-700/70 bg-[#262628]/95 px-1.5 py-1 shadow-2xl ${adj.above ? "top-full mt-3" : "bottom-full mb-2.5"}`}
-          style={{ transform: `translateX(calc(-50% + ${adj.shift}px))` }}
+          className={`absolute left-1/2 z-40 flex flex-wrap items-center justify-center gap-0.5 rounded-2xl border border-zinc-700/70 bg-[#262628]/95 px-1.5 py-1 shadow-2xl ${adj.above ? "top-full" : "bottom-full"}`}
+          style={{
+            transform: `translateX(calc(-50% + ${adj.shift}px)) scale(${editorCounterScale})`,
+            transformOrigin: adj.above ? "50% 0" : "50% 100%",
+            maxWidth: props.compactEditor ? Math.max(260, window.innerWidth - 88) : "calc(100vw - 1rem)",
+            marginTop: adj.above ? 10 * editorCounterScale : undefined,
+            marginBottom: adj.above ? undefined : 10 * editorCounterScale,
+          }}
         >
           {node.type === "image" && node.url && (
             <CropControls node={node} onCropToNew={props.onCropToNew} onMultiAngle={props.onMultiAngle} />
@@ -5074,13 +5487,33 @@ function NodeCard(props: {
       )}
 
       {/* ===== 选中浮层：下方生成面板 ===== */}
-      {expanded && (
+      {showEditor && (
         <div
           ref={panelRef}
           onPointerDown={(e) => e.stopPropagation()}
-          className={`scroll-thin absolute left-1/2 z-40 overflow-y-auto overscroll-contain rounded-3xl border border-zinc-700/70 bg-[#1e1e20] p-3.5 shadow-2xl ${adj.above ? "bottom-full mb-2.5" : "top-full mt-3"}`}
-          style={{ transform: `translateX(calc(-50% + ${adj.shift}px))`, width: panelW, maxHeight: panelMaxH }}
+          className={`scroll-thin absolute left-1/2 z-40 overflow-y-auto overscroll-contain rounded-3xl border border-zinc-700/70 bg-[#1e1e20] p-3.5 shadow-2xl ${adj.above ? "bottom-full" : "top-full"}`}
+          style={{
+            transform: `translateX(calc(-50% + ${adj.shift}px)) scale(${editorCounterScale})`,
+            transformOrigin: adj.above ? "50% 100%" : "50% 0",
+            width: panelW,
+            maxHeight: panelMaxH,
+            marginTop: adj.above ? undefined : 10 * editorCounterScale,
+            marginBottom: adj.above ? 10 * editorCounterScale : undefined,
+          }}
         >
+          <div className="sticky -top-3.5 z-10 -mx-3.5 -mt-3.5 mb-3 flex items-center justify-between gap-2 border-b border-zinc-800 bg-[#1e1e20] px-3.5 py-2.5">
+            <span className="min-w-0 truncate text-xs font-medium text-zinc-200">{meta.label}节点 · {node.title}</span>
+            <button
+              type="button"
+              aria-expanded={true}
+              aria-label="收起节点编辑"
+              title="收起编辑面板，只留小按钮"
+              onClick={props.onToggleEditor}
+              className={COLLAPSE_BTN_CLASS}
+            >
+              <Minimize2 size={13} /> 收起编辑
+            </button>
+          </div>
           {node.type === "image" && (
             <>
               <RefThumbRow refs={mediaRefs} onAddReference={props.onAddReference} onRemoveRef={props.onRemoveRef} />
@@ -5169,9 +5602,17 @@ function NodeCard(props: {
                     由 {node.clips?.length} 段合成{node.duration ? ` · 总时长约 ${node.duration} 秒` : ""}
                   </span>
                 ) : (
-                  <span className="rounded-lg bg-[#141415] px-2 py-1.5 text-xs text-zinc-400" title="视频生成服务固定输出约 10 秒">
-                    约 10 秒
-                  </span>
+                  <select
+                    aria-label="视频时长（单段最长 30 秒）"
+                    title="单条视频一次可生成约 30 秒；30 秒内一段直出，超过 30 秒在 Agent 里说总时长会自动分段"
+                    value={node.duration ?? 30}
+                    onChange={(e) => props.onUpdate({ duration: Number(e.target.value) })}
+                    className="rounded-lg bg-[#141415] px-2 py-1.5 text-xs text-zinc-300 outline-none"
+                  >
+                    {[...new Set([node.duration ?? 30, 5, 10, 15, 20, 30])].sort((a, b) => a - b).map((d) => (
+                      <option key={d} value={d}>{d} 秒{d === 30 ? "（单段上限）" : ""}</option>
+                    ))}
+                  </select>
                 )}
                 {(node.clips?.length ?? 0) >= 2 && node.status === "error" && (
                   <button type="button" onClick={props.onRetryMerge} className="rounded-lg bg-[#f5c518] px-2.5 py-1.5 text-xs font-semibold text-zinc-900 hover:bg-[#ffd83d]">
@@ -5641,9 +6082,11 @@ function Minimap({ nodes, onJump }: { nodes: CanvasNode[]; onJump: (node: Canvas
 /* ================= 浮动面板 ================= */
 function SidePanel(props: {
   panel: Exclude<Panel, null>;
+  topBarOpen: boolean;
+  onCollapse: () => void;
   canvas: CanvasData;
   mediaNodes: CanvasNode[];
-  usage?: { total: number; items: { id: number; kind: string; label: string; cost: number; createdAt: string }[] };
+  usage?: UsageData;
   quotaGuard?: { autoResumeEnabled: boolean; frozen: boolean; needsConfirm: boolean; pendingSegments: number; batchPendingSegments: number; authorizedSegments: number; estimatedCostPerSegment: number; estimatedBatchCost: number; estimatedTotalCost: number; nextSegmentTitle: string; videoRouteLabel?: string; videoRouteIsApi?: boolean };
   selectedNode?: CanvasNode;
   onClose: () => void;
@@ -5674,12 +6117,7 @@ function SidePanel(props: {
 }) {
   const [query, setQuery] = useState("");
   const [assetFilter, setAssetFilter] = useState<"all" | "image" | "video" | "audio">("all");
-  const titles: Record<string, string> = {
-    assets: "资产库", layers: "图层编辑",
-    toolbox: "工具箱", search: "搜索节点", history: "生成历史", usage: "账号额度与用量",
-    prompts: "提示词库", shortcuts: "快捷键", projects: "项目管理",
-    presets: "预设画布", providers: "模型分类 / API",
-  };
+  const titles = PANEL_TITLES;
   const searchResults = props.canvas.nodes.filter(
     (n) => !query || n.title.includes(query) || (n.text ?? "").includes(query) || (n.prompt ?? "").includes(query),
   );
@@ -5719,13 +6157,25 @@ function SidePanel(props: {
       data-ui
       data-popover
       aria-label={titles[props.panel]}
-      className={`absolute bottom-safe-offset-3 left-16 top-3 z-30 flex flex-col rounded-2xl border border-zinc-800 bg-[#1e1e20] shadow-2xl sm:left-40 ${props.panel === "presets" || props.panel === "providers" ? "w-[min(560px,calc(100vw-5rem))] sm:w-[min(560px,calc(100vw-11rem))]" : "w-[min(340px,calc(100vw-5rem))] sm:w-[min(340px,calc(100vw-11rem))]"}`}
+      className={`absolute bottom-safe-offset-3 left-16 z-30 flex flex-col rounded-2xl border border-zinc-800 bg-[#1e1e20] shadow-2xl sm:left-40 ${props.topBarOpen ? "top-3" : "top-14"} ${props.panel === "presets" || props.panel === "providers" ? "w-[min(560px,calc(100vw-5rem))] sm:w-[min(560px,calc(100vw-11rem))]" : "w-[min(340px,calc(100vw-5rem))] sm:w-[min(340px,calc(100vw-11rem))]"}`}
     >
-      <div className="flex items-center justify-between px-4 pb-2 pt-3.5">
-        <h2 className="text-sm font-semibold">{titles[props.panel]}</h2>
-        <button type="button" aria-label="关闭面板" onClick={props.onClose} className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800">
-          <X size={16} />
-        </button>
+      <div className="flex items-center justify-between gap-2 px-4 pb-2 pt-3.5">
+        <h2 className="min-w-0 truncate text-sm font-semibold">{titles[props.panel]}</h2>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            aria-expanded={true}
+            aria-label={`收起${titles[props.panel]}面板`}
+            title="收起面板，只留小按钮"
+            onClick={props.onCollapse}
+            className={COLLAPSE_BTN_CLASS}
+          >
+            <ChevronLeft size={14} /> 收起
+          </button>
+          <button type="button" aria-label="关闭面板" title="关闭面板（小按钮一并消失）" onClick={props.onClose} className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800">
+            <X size={16} />
+          </button>
+        </div>
       </div>
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 pb-4">
         {props.panel === "assets" && (
@@ -5762,17 +6212,17 @@ function SidePanel(props: {
                     aria-label={`把资产 ${node.title} 添加到画布（可拖拽）`}
                     title="点击添加，或拖到画布任意位置"
                   >
-                    <span className="flex aspect-video items-center justify-center overflow-hidden">
+                    <span className="relative flex aspect-video items-center justify-center overflow-hidden">
                       {node.type === "video" ? (
-                        node.posterUrl ? (
-                          <img src={node.posterUrl} alt={node.title} className="h-full w-full object-cover" />
+                        node.posterUrl || node.posterBlobKey ? (
+                          <RobustMediaImage src={node.posterUrl} blobKey={node.posterBlobKey} contentType="image/jpeg" alt={node.title} />
                         ) : (
-                          <video src={node.url} muted playsInline preload="metadata" className="h-full w-full object-cover" />
+                          <Video size={22} className="text-zinc-600" />
                         )
                       ) : node.type === "audio" ? (
                         <Music size={22} className="text-zinc-600" />
                       ) : (
-                        <img src={node.url} alt={node.title} className="h-full w-full object-cover" />
+                        <RobustMediaImage src={node.url} blobKey={node.blobKey} contentType={node.contentType} alt={node.title} />
                       )}
                     </span>
                     <span className="block truncate px-2 py-1.5 text-xs text-zinc-300 group-hover:text-white">{node.title}</span>
@@ -5824,7 +6274,7 @@ function SidePanel(props: {
                   <li key={item.id} className="rounded-lg bg-[#141415] px-3 py-2">
                     <p className="truncate text-sm text-zinc-200">{item.label}</p>
                     <p className="mt-0.5 text-xs text-zinc-500">
-                      {new Date(item.createdAt).toLocaleString("zh-CN")} · ✦{item.cost}
+                      {new Date(item.createdAt).toLocaleString("zh-CN")} · {item.source === "muse" ? "Muse" : item.source === "api-manual" ? "API 手动" : "API 历史"} · {usageAmountLabel(item)}
                     </p>
                   </li>
                 ))}
@@ -5837,27 +6287,7 @@ function SidePanel(props: {
           <>
             <BalanceSection balance={props.balance} balanceRefresh={props.balanceRefresh} showNotice={props.showNotice} />
             <QuotaGuardSection quotaGuard={props.quotaGuard} showNotice={props.showNotice} />
-            <div className="mt-3 rounded-xl bg-[#141415] px-4 py-3">
-              <p className="text-xs text-zinc-500">本画布估算消耗</p>
-              <p className="mt-1 flex items-center gap-1.5 text-2xl font-semibold">
-                <Sparkles size={20} className="text-[#f5c518]" />
-                <span className="font-mono">{props.usage?.total ?? 0}</span>
-              </p>
-              <p className="mt-2 text-xs leading-relaxed text-zinc-500">
-                Muse 原生：生图 ✦10 / 生视频 ✦60 / Agent 与文本 AI ✦2，实际消耗你的 Muse 账号额度，此处为估算累计。按分类切到第三方 API 的生成记为 ✦0 并标注「第三方 API · 服务商 · 模型」，消耗服务商自己的额度，本画布不显示也不伪造第三方余额。
-              </p>
-            </div>
-            <ul className="mt-3 space-y-1">
-              {props.usage?.items.slice(0, 30).map((item) => (
-                <li key={item.id} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-zinc-300 hover:bg-zinc-800">
-                  <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] ${item.kind.startsWith("api-") ? "bg-sky-950 text-sky-300" : "bg-zinc-800 text-zinc-400"}`}>
-                    {item.kind.startsWith("api-") ? "第三方 API" : "Muse"}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                  <span className="font-mono text-xs text-zinc-500">✦{item.cost}</span>
-                </li>
-              ))}
-            </ul>
+            <UsageLedgerSection usage={props.usage} showNotice={props.showNotice} />
           </>
         )}
 
@@ -5970,20 +6400,192 @@ function SidePanel(props: {
 }
 
 
+type UsageItem = {
+  id: number; kind: string; label: string; cost: number;
+  source: "muse" | "api-auto" | "api-manual";
+  amount: number | null; unit: string; createdAt: string;
+};
+type UsageData = { total: number; items: UsageItem[] };
+
+function usageAmountLabel(item: UsageItem): string {
+  if (item.source === "muse") return `✦${item.cost}`;
+  if (item.source === "api-manual") return `${item.amount ?? 0}${item.unit ? ` ${item.unit}` : ""}`;
+  return "历史记录";
+}
+
+// 账本分两本（2026-12-17 主人定）：Muse 消耗自动记录、合计只算它；
+// 第三方 API 不再自动记账，用户可手动加入（可加可不加），历史自动
+// 记录保留展示但不进合计。手动记录可删，自动记录不删。
+function UsageLedgerSection(props: { usage?: UsageData; showNotice: (msg: string) => void }) {
+  const queryClient = useQueryClient();
+  const [label, setLabel] = useState("");
+  const [amount, setAmount] = useState("");
+  const [unit, setUnit] = useState("¥");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const items = props.usage?.items ?? [];
+  const museItems = items.filter((i) => i.source === "muse").slice(0, 30);
+  const apiItems = items.filter((i) => i.source !== "muse").slice(0, 30);
+  const manualByUnit = new Map<string, number>();
+  for (const i of items) {
+    if (i.source === "api-manual" && i.amount != null) {
+      manualByUnit.set(i.unit || "（无单位）", (manualByUnit.get(i.unit || "（无单位）") ?? 0) + i.amount);
+    }
+  }
+  const addEntry = async () => {
+    const amt = Number(amount);
+    if (!label.trim()) { setError("请填写说明，如「中转站图片 API · 雪落无伤三视图」"); return; }
+    if (!amount.trim() || !Number.isFinite(amt) || amt < 0) { setError("请填写金额/数量（数字，可为 0）"); return; }
+    setBusy(true);
+    setError("");
+    try {
+      await api.addApiUsageEntry({ label: label.trim(), amount: amt, unit: unit.trim() });
+      setLabel("");
+      setAmount("");
+      props.showNotice("已手动加入 API 账本（不计入 Muse 合计）");
+      await queryClient.invalidateQueries({ queryKey: ["state"] });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "加入失败，请重试");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const deleteEntry = async (id: number) => {
+    setBusy(true);
+    try {
+      await api.deleteApiUsageEntry({ id });
+      props.showNotice("已删除这条手动 API 记录");
+      await queryClient.invalidateQueries({ queryKey: ["state"] });
+    } catch (e) {
+      props.showNotice(e instanceof Error ? e.message : "删除失败，请重试");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <div className="mt-3 rounded-xl bg-[#141415] px-4 py-3">
+        <p className="text-xs text-zinc-500">Muse 消耗（自动记录 · 本画布估算）</p>
+        <p className="mt-1 flex items-center gap-1.5 text-2xl font-semibold">
+          <Sparkles size={20} className="text-[#f5c518]" />
+          <span className="font-mono">{props.usage?.total ?? 0}</span>
+        </p>
+        <p className="mt-2 text-xs leading-relaxed text-zinc-500">
+          合计只算 Muse：生图 ✦10 / 生视频 ✦60 / Agent 与文本 AI ✦2，实际消耗你的 Muse 账号额度，此处为估算累计。
+        </p>
+      </div>
+      {museItems.length > 0 && (
+        <ul className="mt-2 space-y-1">
+          {museItems.map((item) => (
+            <li key={item.id} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-zinc-300 hover:bg-zinc-800">
+              <span className="shrink-0 rounded-full bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">Muse</span>
+              <span className="min-w-0 flex-1 truncate">{item.label}</span>
+              <span className="font-mono text-xs text-zinc-500">✦{item.cost}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="mt-4 rounded-xl bg-[#141415] px-4 py-3">
+        <p className="text-xs text-zinc-500">第三方 API 账本（手动加入）</p>
+        <p className="mt-2 text-xs leading-relaxed text-zinc-500">
+          API 生成消耗服务商自己的额度，不再自动记账，也不计入上面的 Muse 合计。想记的话在这里手动加入，不加也可以；以前自动留下的 API 记录保留在下方，同样不进合计。
+        </p>
+        {manualByUnit.size > 0 && (
+          <p className="mt-2 text-sm text-zinc-200">
+            手动合计：{[...manualByUnit.entries()].map(([u, v]) => `${Math.round(v * 100) / 100} ${u}`).join(" · ")}
+          </p>
+        )}
+        <div className="mt-3 space-y-2">
+          <label className="block text-xs text-zinc-500" htmlFor="api-usage-label">说明</label>
+          <input
+            id="api-usage-label"
+            aria-label="API 记录说明"
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            placeholder="如：中转站图片 API · 三视图+首帧"
+            {...FIELDS.addApiUsageEntry.label}
+            className="w-full rounded-lg bg-zinc-800/70 px-3 py-2 text-sm outline-none placeholder:text-zinc-600"
+          />
+          <div className="flex gap-2">
+            <div className="min-w-0 flex-1">
+              <label className="block text-xs text-zinc-500" htmlFor="api-usage-amount">金额/数量</label>
+              <input
+                id="api-usage-amount"
+                aria-label="API 记录金额或数量"
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                placeholder="如 1.20"
+                inputMode="decimal"
+                {...FIELDS.addApiUsageEntry.amount}
+                className="mt-1 w-full rounded-lg bg-zinc-800/70 px-3 py-2 text-sm outline-none placeholder:text-zinc-600"
+              />
+            </div>
+            <div className="w-24 shrink-0">
+              <label className="block text-xs text-zinc-500" htmlFor="api-usage-unit">单位</label>
+              <input
+                id="api-usage-unit"
+                aria-label="API 记录单位"
+                value={unit}
+                onChange={(e) => setUnit(e.target.value)}
+                placeholder="¥ / $ / 次"
+                {...FIELDS.addApiUsageEntry.unit}
+                className="mt-1 w-full rounded-lg bg-zinc-800/70 px-3 py-2 text-sm outline-none placeholder:text-zinc-600"
+              />
+            </div>
+          </div>
+          {error && <p className="text-xs text-red-300" role="alert">{error}</p>}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void addEntry()}
+            className="w-full rounded-full bg-white py-2 text-sm font-semibold text-zinc-900 hover:bg-zinc-200 disabled:opacity-50"
+          >
+            手动加入 API 账本
+          </button>
+        </div>
+      </div>
+      {apiItems.length > 0 && (
+        <ul className="mt-2 space-y-1">
+          {apiItems.map((item) => (
+            <li key={item.id} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-zinc-300 hover:bg-zinc-800">
+              <span className="shrink-0 rounded-full bg-sky-950 px-1.5 py-0.5 text-[10px] text-sky-300">
+                {item.source === "api-manual" ? "API · 手动" : "API · 历史"}
+              </span>
+              <span className="min-w-0 flex-1 truncate" title={item.label}>{item.label}</span>
+              <span className="shrink-0 font-mono text-xs text-zinc-500">{usageAmountLabel(item)}</span>
+              {item.source === "api-manual" && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-label={`删除手动 API 记录 ${item.label}`}
+                  title="删除这条手动记录"
+                  onClick={() => void deleteEntry(item.id)}
+                  className="shrink-0 rounded-lg p-1 text-zinc-500 hover:bg-zinc-700 hover:text-zinc-200 disabled:opacity-50"
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
+
 function QuotaGuardSection(props: {
   quotaGuard?: { autoResumeEnabled: boolean; frozen: boolean; needsConfirm: boolean; pendingSegments: number; batchPendingSegments: number; authorizedSegments: number; estimatedCostPerSegment: number; estimatedBatchCost: number; estimatedTotalCost: number; nextSegmentTitle: string; videoRouteLabel?: string; videoRouteIsApi?: boolean };
   showNotice: (msg: string) => void;
 }) {
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
-  const [confirmOpen, setConfirmOpen] = useState(false);
   const g = props.quotaGuard;
   const setAutoResume = async (enabled: boolean) => {
     setBusy(true);
     try {
       const res = await api.setAutoResume({ enabled, confirm: enabled });
       props.showNotice(res.message);
-      setConfirmOpen(false);
       await queryClient.invalidateQueries({ queryKey: ["state"] });
     } catch (e) {
       props.showNotice(e instanceof Error ? e.message : "额度防护开关设置失败");
@@ -5996,30 +6598,20 @@ function QuotaGuardSection(props: {
       <div className="flex items-center justify-between gap-2">
         <p className="text-xs text-zinc-500">额度防护 · 自动续跑</p>
         <span className={`rounded-full px-2 py-0.5 text-[11px] ${g?.autoResumeEnabled ? "bg-[#f5c518]/15 text-[#f5c518]" : "bg-zinc-800 text-zinc-300"}`}>
-          {g?.frozen ? "导入已冻结" : g?.autoResumeEnabled ? "已开启" : "已关闭（默认）"}
+          {g?.frozen ? "导入已冻结" : g?.autoResumeEnabled ? "已开启（默认）" : "已关闭"}
         </span>
       </div>
       <p className="mt-2 text-xs leading-relaxed text-zinc-400">
-        关闭时打开/刷新画布不会自动生成长视频分段；未完成批次会在画布横幅明示视频渠道与预计 Muse 消耗（Muse 原生 ✦60/段、第三方走服务商额度，同批最多 6 段），你确认后才生成。导入他人画布默认冻结。同一视频节点的重复发起与重复回调会自动去重。
+        自动续跑默认开启：打开/刷新画布自动接力已确认/已代批批次内待生成段，不用逐次点击；未授权批次仍在横幅明示渠道与预计消耗（Muse 原生 ✦60/段、第三方走服务商额度，同批最多 6 段），确认后才生成，绝不擅自新开批次。导入他人画布先冻结未确认批次。一键关闭会撤销未发起段授权。重复发起与重复回调自动去重。
         {g && g.pendingSegments > 0 ? ` 当前还剩 ${g.pendingSegments} 段，本批走${g.videoRouteLabel ?? "Muse 原生"}，预计 Muse 消耗 ✦${g.estimatedBatchCost}。` : ""}
       </p>
-      {confirmOpen ? (
-        <div className="mt-2 rounded-lg border border-[#f5c518]/40 bg-[#f5c518]/10 px-3 py-2 text-xs leading-relaxed text-zinc-100">
-          开启后打开/刷新画布会自动续跑未完成长视频（视频渠道 {g?.videoRouteLabel ?? "Muse 原生"}、同批最多 6 段），不再逐批确认。确认开启？
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            <button type="button" disabled={busy} onClick={() => void setAutoResume(true)} className="rounded-full bg-[#f5c518] px-3 py-1.5 text-xs font-semibold text-zinc-900 hover:bg-[#ffd83d] disabled:opacity-50">
-              {busy ? "开启中…" : "确认开启自动续跑"}
-            </button>
-            <button type="button" disabled={busy} onClick={() => setConfirmOpen(false)} className="rounded-full bg-zinc-800 px-3 py-1.5 text-xs text-zinc-100 hover:bg-zinc-700 disabled:opacity-50">取消</button>
-          </div>
-        </div>
-      ) : g?.autoResumeEnabled ? (
+      {g?.autoResumeEnabled ? (
         <button type="button" disabled={busy} onClick={() => void setAutoResume(false)} className="mt-2 rounded-full bg-zinc-800 px-3 py-1.5 text-xs text-zinc-100 hover:bg-zinc-700 disabled:opacity-50">
-          关闭自动续跑并暂停未发起分段
+          一键关闭自动续跑并暂停未发起分段
         </button>
       ) : (
-        <button type="button" disabled={busy} onClick={() => setConfirmOpen(true)} className="mt-2 rounded-full bg-zinc-800 px-3 py-1.5 text-xs text-zinc-100 hover:bg-zinc-700 disabled:opacity-50">
-          开启自动续跑…
+        <button type="button" disabled={busy} onClick={() => void setAutoResume(true)} className="mt-2 rounded-full bg-zinc-800 px-3 py-1.5 text-xs text-zinc-100 hover:bg-zinc-700 disabled:opacity-50">
+          一键开启自动续跑
         </button>
       )}
     </div>
@@ -6266,6 +6858,8 @@ function ProjectsPanel(props: {
   onImport: () => void;
   showNotice: (m: string) => void;
 }) {
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [forceDeleteId, setForceDeleteId] = useState<number | null>(null);
   const act = async (fn: () => Promise<{ ok: boolean; error?: string }>, msg: string) => {
     try {
       const res = await fn();
@@ -6290,7 +6884,27 @@ function ProjectsPanel(props: {
               {pr.id !== props.projectId && (
                 <button type="button" onClick={() => void act(() => api.switchProject({ projectId: pr.id }), `已切换到「${pr.name}」`)} className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-zinc-900 hover:bg-zinc-200">打开</button>
               )}
-              <button type="button" onClick={() => void act(() => api.deleteProject({ projectId: pr.id }), "项目已删除")} className="rounded-full bg-zinc-800 px-3 py-1 text-xs text-red-300 hover:bg-zinc-700">删除</button>
+              {confirmDeleteId === pr.id ? (
+                <>
+                  <button type="button" onClick={() => {
+                    const force = forceDeleteId === pr.id;
+                    void (async () => {
+                      try {
+                        const res = await api.deleteProject({ projectId: pr.id, force });
+                        if (!res.ok) {
+                          if (!force && /生成中|未完成/.test(res.error ?? "")) setForceDeleteId(pr.id);
+                          throw new Error(res.error ?? "删除失败");
+                        }
+                        setConfirmDeleteId(null); setForceDeleteId(null);
+                        props.onChanged(); props.showNotice("项目已删除");
+                      } catch (e) { props.showNotice(e instanceof Error ? e.message : "删除失败"); }
+                    })();
+                  }} className="rounded-full bg-red-600 px-3 py-1 text-xs font-semibold text-white hover:bg-red-500">{forceDeleteId === pr.id ? "仍要强制删除" : "确认删除"}</button>
+                  <button type="button" onClick={() => { setConfirmDeleteId(null); setForceDeleteId(null); }} className="rounded-full bg-zinc-800 px-3 py-1 text-xs text-zinc-300 hover:bg-zinc-700">取消</button>
+                </>
+              ) : (
+                <button type="button" onClick={() => setConfirmDeleteId(pr.id)} className="rounded-full bg-zinc-800 px-3 py-1 text-xs text-red-300 hover:bg-zinc-700">删除</button>
+              )}
             </div>
           </li>
         ))}
@@ -6390,6 +7004,7 @@ function AgentPanel(props: {
   materialCandidates: MaterialCandidate[];
   materialQuery: string;
   draftPrompt: { text: string; nonce: number } | null;
+  preferredSessionId?: string;
 }) {
   const queryClient = useQueryClient();
   const [input, setInput] = useState("");
@@ -6401,9 +7016,26 @@ function AgentPanel(props: {
   const [mentionFilter, setMentionFilter] = useState("");
   const mentionStartRef = useRef<number | null>(null);
   const [sessionId, setSessionId] = useState("default");
+  const manualSessionRef = useRef(false);
+  // 公司转接/长视频进度写在项目 sessionId 下；面板默认停在 default 会让
+  // 用户看不到本项目进度、还看到旧项目对话。未手动切换时自动跟随当前项目会话。
+  useEffect(() => {
+    if (!manualSessionRef.current && props.preferredSessionId && props.preferredSessionId !== sessionId) {
+      setSessionId(props.preferredSessionId);
+    }
+  }, [props.preferredSessionId, sessionId]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [skillOpen, setSkillOpen] = useState(false);
-  const [activeSkillIds, setActiveSkillIds] = useState<string[]>([]);
+  // Skill 开关：首次默认启用推荐套（共享视觉核心）；启用/停用选择记在
+  // 本机，停用的 Skill 随请求以 disabledSkillIds 告知服务端、绝不注入
+  // （含长视频 Skill 的自动激活，用户明确停用后也不再自动注入）。
+  const [activeSkillIds, setActiveSkillIds] = useState<string[]>(() => loadSkillPrefs().active);
+  const [disabledSkillIds, setDisabledSkillIds] = useState<string[]>(() => loadSkillPrefs().disabled);
+  useEffect(() => {
+    try {
+      localStorage.setItem(SKILL_PREFS_KEY, JSON.stringify({ active: activeSkillIds, disabled: disabledSkillIds }));
+    } catch { /* 本机存储不可用时只在本会话内生效 */ }
+  }, [activeSkillIds, disabledSkillIds]);
   const [autoGenerate, setAutoGenerate] = useState(true);
   const [width, setWidth] = useState(380);
   const [skillDetailId, setSkillDetailId] = useState<string | null>(null);
@@ -6474,6 +7106,7 @@ function AgentPanel(props: {
         message,
         sessionId,
         skillIds: activeSkillIds,
+        disabledSkillIds,
         selectedNodeId: props.selectedNode?.id,
         autoGenerate,
         mentionBindings: bindings,
@@ -6517,7 +7150,7 @@ function AgentPanel(props: {
   const deleteSession = useMutation({
     mutationFn: (id: string) => api.clearChat({ sessionId: id }),
     onSuccess: (_res, id) => {
-      if (id === sessionId) setSessionId(uid("s"));
+      if (id === sessionId) { manualSessionRef.current = true; setSessionId(uid("s")); }
       queryClient.invalidateQueries({ queryKey: ["state"] });
     },
   });
@@ -6571,19 +7204,22 @@ function AgentPanel(props: {
   });
 
   const toggleSkill = (id: string) => {
-    setActiveSkillIds((list) => {
-      if (list.includes(id)) return list.filter((x) => x !== id);
-      if (list.length >= 5) { props.showNotice("最多同时激活 5 个 Skill"); return list; }
-      return [...list, id];
-    });
+    if (activeSkillIds.includes(id)) {
+      setActiveSkillIds(activeSkillIds.filter((x) => x !== id));
+      setDisabledSkillIds((list) => [...new Set([...list, id])].slice(0, 15));
+      return;
+    }
+    if (activeSkillIds.length >= 5) { props.showNotice("最多同时启用 5 个 Skill"); return; }
+    setActiveSkillIds([...activeSkillIds, id]);
+    setDisabledSkillIds((list) => list.filter((x) => x !== id));
   };
 
   return (
     <aside
       data-ui
       aria-label="Agent 面板"
-      style={{ width: `min(${width}px, calc(100vw - 1rem))` }}
-      className={`${props.open ? "flex" : "hidden"} absolute bottom-2 right-2 top-2 z-30 flex-col rounded-3xl border border-zinc-800 bg-[#171718] shadow-2xl lg:relative lg:bottom-auto lg:right-auto lg:top-auto lg:mb-2 lg:mr-2 lg:flex lg:shrink-0`}
+      style={{ "--agent-panel-width": `${width}px` } as React.CSSProperties}
+      className={`${props.open ? "flex" : "hidden"} absolute bottom-safe-offset-2 left-2 right-2 z-30 h-[min(78dvh,720px)] flex-col rounded-3xl border border-zinc-800 bg-[#171718] shadow-2xl sm:left-auto sm:w-[min(420px,calc(100vw-1rem))] lg:relative lg:bottom-auto lg:left-auto lg:right-auto lg:top-auto lg:mb-2 lg:mr-2 lg:h-auto lg:w-[var(--agent-panel-width)] lg:shrink-0`}
     >
       <div
         role="separator"
@@ -6603,8 +7239,8 @@ function AgentPanel(props: {
           {messages.length ? (sessions.find((x) => x.id === sessionId)?.title ?? "会话") : "新会话"}
         </h2>
         <div className="flex shrink-0 items-center gap-1">
-          <button type="button" data-agent-popover-toggle onClick={() => { setHistoryOpen(false); setMentionOpen(false); setSkillOpen((o) => !o); }} aria-expanded={skillOpen} className="rounded-full bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700" title="内置 14 个 Skill：core / workflow / script / image / 分镜 / 角色设定 / video / 找素材 等">
-            14 Skills{activeSkillIds.length ? ` · 已激活 ${activeSkillIds.length}` : ""}
+          <button type="button" data-agent-popover-toggle onClick={() => { setHistoryOpen(false); setMentionOpen(false); setSkillOpen((o) => !o); }} aria-expanded={skillOpen} className="rounded-full bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700" title="Skill 开关：共享视觉核心为推荐套、默认启用；可停用，停用的 Skill 不会注入 Agent">
+            {props.skills.length} Skills{activeSkillIds.length ? ` · 已启用 ${activeSkillIds.length}` : " · 未启用"}
           </button>
           <button type="button" data-agent-popover-toggle aria-label="历史会话" title="历史会话" onClick={() => { setSkillOpen(false); setMentionOpen(false); setHistoryOpen((o) => !o); }} className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800">
             <History size={16} />
@@ -6613,13 +7249,20 @@ function AgentPanel(props: {
             type="button"
             aria-label="开始新会话"
             title="新会话"
-            onClick={() => { setSessionId(uid("s")); setHistoryOpen(false); }}
+            onClick={() => { manualSessionRef.current = true; setSessionId(uid("s")); setHistoryOpen(false); }}
             className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800"
           >
             <MessageSquarePlus size={16} />
           </button>
-          <button type="button" aria-label="关闭 Agent 面板" onClick={props.onClose} className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 lg:hidden">
-            <X size={16} />
+          <button
+            type="button"
+            aria-expanded={true}
+            aria-label="收起 Agent 面板"
+            title="收起 Agent 面板，只留小按钮"
+            onClick={props.onClose}
+            className={COLLAPSE_BTN_CLASS}
+          >
+            <ChevronRight size={14} /> 收起
           </button>
         </div>
       </div>
@@ -6630,7 +7273,7 @@ function AgentPanel(props: {
             <p className="px-2 py-2 text-sm text-zinc-500">还没有历史会话</p>
           ) : sessions.map((sess) => (
             <div key={sess.id} className={`flex items-center gap-1 rounded-lg px-2 py-1.5 ${sess.id === sessionId ? "bg-zinc-800" : ""}`}>
-              <button type="button" onClick={() => { setSessionId(sess.id); setHistoryOpen(false); }} className="min-w-0 flex-1 truncate text-left text-sm text-zinc-200">
+              <button type="button" onClick={() => { manualSessionRef.current = true; setSessionId(sess.id); setHistoryOpen(false); }} className="min-w-0 flex-1 truncate text-left text-sm text-zinc-200">
                 {sess.title} <span className="text-xs text-zinc-500">· {sess.count} 条</span>
               </button>
               <button type="button" aria-label={`删除会话 ${sess.title}`} onClick={() => deleteSession.mutate(sess.id)} className="shrink-0 rounded p-1 text-zinc-500 hover:bg-zinc-700 hover:text-red-300">
@@ -6834,7 +7477,7 @@ function AgentPanel(props: {
         {activeSkillIds.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-1.5">
             {props.skills.filter((sk) => activeSkillIds.includes(sk.id)).map((sk) => (
-              <button key={sk.id} type="button" onClick={() => toggleSkill(sk.id)} aria-label={`取消 Skill ${sk.name}`} className="rounded-full bg-[#f5c518] px-2.5 py-1 text-xs font-semibold text-zinc-900">
+              <button key={sk.id} type="button" onClick={() => toggleSkill(sk.id)} aria-label={`停用 Skill ${sk.name}`} title="已启用，点击停用；停用后不注入 Agent" className="rounded-full bg-[#f5c518] px-2.5 py-1 text-xs font-semibold text-zinc-900">
                 Skill · {sk.name} ×
               </button>
             ))}
@@ -6889,25 +7532,25 @@ function AgentPanel(props: {
           )}
           {skillOpen && (
             <div data-agent-popover className="scroll-thin absolute bottom-full left-0 mb-2 max-h-[min(600px,72vh)] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-zinc-800 bg-[#262628] p-2 shadow-2xl">
-              <p className="px-1 pb-1.5 text-xs text-zinc-500">选择 Skill（最多 5 个，按其创作方式执行）</p>
+              <p className="px-1 pb-1.5 text-xs leading-relaxed text-zinc-500">Skill 开关（最多同时启用 5 个）：共享视觉核心为推荐套、默认启用；只注入已启用 Skill 的核心规则，停用的不注入。</p>
               {props.skills.map((sk) => (
                 <div key={sk.id}>
                 <div className="flex items-center gap-1">
-                  <button type="button" onClick={() => toggleSkill(sk.id)} aria-pressed={activeSkillIds.includes(sk.id)} aria-label={`Skill ${sk.name}`} className={`min-w-0 flex-1 rounded-lg px-2.5 py-2 text-left hover:bg-zinc-700 ${activeSkillIds.includes(sk.id) ? "bg-zinc-700 text-white" : "text-zinc-200"}`}>
-                    <span className="block truncate text-sm">{activeSkillIds.includes(sk.id) ? "✓ " : ""}{sk.name}</span>
+                  <button type="button" onClick={() => toggleSkill(sk.id)} aria-pressed={activeSkillIds.includes(sk.id)} aria-label={`Skill ${sk.name}`} title={activeSkillIds.includes(sk.id) ? "已启用，点击停用" : "未启用，点击启用"} className={`min-w-0 flex-1 rounded-lg px-2.5 py-2 text-left hover:bg-zinc-700 ${activeSkillIds.includes(sk.id) ? "bg-zinc-700 text-white" : "text-zinc-200"}`}>
+                    <span className="block truncate text-sm">{activeSkillIds.includes(sk.id) ? "✓ 已启用 · " : ""}{sk.name}</span>
                     {sk.desc && <span className="block truncate text-[11px] text-zinc-500">{sk.desc}</span>}
                   </button>
                   <button type="button" aria-label={`查看 Skill ${sk.name} 详情`} aria-expanded={skillDetailId === sk.id} onClick={() => setSkillDetailId(skillDetailId === sk.id ? null : sk.id)} className="shrink-0 rounded p-1.5 text-zinc-500 hover:bg-zinc-700 hover:text-zinc-200">
                     <ChevronDown size={14} className={skillDetailId === sk.id ? "rotate-180" : ""} />
                   </button>
                   {!sk.id.startsWith("builtin-") && (
-                    <button type="button" aria-label={`删除 Skill ${sk.name}`} onClick={() => { props.onDeleteSkill(sk.id); setActiveSkillIds((l) => l.filter((x) => x !== sk.id)); }} className="shrink-0 rounded p-1 text-zinc-500 hover:text-red-300">
+                    <button type="button" aria-label={`删除 Skill ${sk.name}`} onClick={() => { props.onDeleteSkill(sk.id); setActiveSkillIds((l) => l.filter((x) => x !== sk.id)); setDisabledSkillIds((l) => l.filter((x) => x !== sk.id)); }} className="shrink-0 rounded p-1 text-zinc-500 hover:text-red-300">
                       <Trash2 size={14} />
                     </button>
                   )}
                 </div>
                 {skillDetailId === sk.id && (
-                  <p className="mx-1 mb-1.5 rounded-lg bg-[#141415] px-2.5 py-2 text-xs leading-relaxed text-zinc-400">{sk.content}</p>
+                  <p className="mx-1 mb-1.5 whitespace-pre-wrap break-words rounded-lg bg-[#141415] px-2.5 py-2 text-xs leading-relaxed text-zinc-400">{sk.content}</p>
                 )}
                 </div>
               ))}
@@ -6920,8 +7563,9 @@ function AgentPanel(props: {
                       const skill = { id: uid("sk"), name: skillDraft.name.trim(), content: skillDraft.content.trim() };
                       props.onSaveSkill(skill);
                       setActiveSkillIds((l) => [...l.slice(-4), skill.id]);
+                      setDisabledSkillIds((l) => l.filter((x) => x !== skill.id));
                       setSkillDraft(null);
-                      props.showNotice("Skill 已保存并激活");
+                      props.showNotice("Skill 已保存并启用");
                     }} className="rounded-full bg-white px-3 py-1.5 text-xs font-semibold text-zinc-900 disabled:opacity-40">保存 Skill</button>
                     <button type="button" onClick={() => setSkillDraft(null)} className="rounded-full bg-zinc-800 px-3 py-1.5 text-xs text-zinc-300">取消</button>
                   </div>

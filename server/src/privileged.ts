@@ -5,7 +5,7 @@
 //    writableWorkDir that, in production, fell through to /tmp; the
 //    background generation agent runs in a different filesystem view and
 //    media.generate_video could not open those /tmp paths ("No such file
-//    or directory", 2026-12-16 《示例长视频》第 1 段实证). Now the action
+//    or directory", 2026-12-16 《她的一天》第 1 段实证). Now the action
 //    puts the verified JPEG into this Space's blob store and this handler
 //    confirms the object file really landed on disk (non-empty, decodable
 //    mjpeg, sane dimensions) before the task is spawned; the spawned agent
@@ -212,7 +212,7 @@ async function probe(path: string): Promise<ProbeInfo> {
       "-of", "json",
       path,
     ],
-    { maxBuffer: 4 * 1024 * 1024 },
+    { maxBuffer: 4 * 1024 * 1024, timeout: 30000 },
   );
   const parsed = JSON.parse(stdout) as {
     streams?: { codec_type?: string; codec_name?: string; width?: number; height?: number }[];
@@ -460,7 +460,7 @@ async function mergeVideoFiles(
     "-movflags", "+faststart",
     outPath,
   );
-  await execFileAsync("ffmpeg", ffmpegArgs, { maxBuffer: 16 * 1024 * 1024 });
+  await execFileAsync("ffmpeg", ffmpegArgs, { maxBuffer: 16 * 1024 * 1024, timeout: 240000 });
 
   const outInfo = await probe(outPath);
   const meta = {

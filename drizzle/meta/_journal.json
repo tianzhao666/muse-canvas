@@ -43,6 +43,13 @@
       "when": 1797358150501,
       "tag": "0006_balance_refresh_state_and_job_batch",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797443587828,
+      "tag": "0007_usage_log_source_split",
+      "breakpoints": true
     }
   ]
 }

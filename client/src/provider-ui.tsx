@@ -516,7 +516,7 @@ function ModelCategoryRoutes(props: {
       <p className="mt-1 text-xs leading-relaxed text-zinc-500">
         不同模型干不同的事：需要图片就调用图片模型、需要视频就调用视频模型，以此类推。
         默认全部 Muse 原生零配置；某类选了 API 后，该类任务优先走 API，其他类不受影响，随时可切回 Muse。
-        API 失败会如实报错停在节点，不会悄悄改走 Muse 消耗额度。
+        API 失败会如实报错停在节点，不会悄悄改走 Muse 消耗额度。文本 API 流式收字（空闲 45 秒/总 300 秒超时），超时自动缩短提示词重试 1 次并标注上游可能已计费；账本只自动记录 Muse 消耗，API 用量在用量面板手动加入。
       </p>
       <ul className="mt-2.5 space-y-2">
         {order.map((m) => {
@@ -753,7 +753,7 @@ export function ProvidersPanel(props: {
         <p className="mt-1">
           Key 只存本 Space 服务端，界面只显示末 4 位掩码；不进画布 JSON、不进导入导出文件、不写日志，
           只发给配置的主机。Base URL 拒绝内网/本机/元数据地址，https 优先，http 会明确警告。
-          第三方生成消耗服务商自己的额度，本画布不显示也不伪造第三方余额。
+          第三方生成消耗服务商自己的额度，本画布不显示也不伪造第三方余额，也不自动记账——用量面板可手动加入 API 记录。
         </p>
       </div>
 

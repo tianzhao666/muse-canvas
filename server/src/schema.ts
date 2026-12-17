@@ -1,4 +1,4 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const projects = sqliteTable("projects", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -21,11 +21,19 @@ export const chatMessages = sqliteTable("chat_messages", {
     .$defaultFn(() => new Date()),
 });
 
+// 用量流水分两本账（2026-12-17 主人定）：只自动记录 Muse 消耗
+// （source=muse，cost 为 ✦ 估算）；第三方 API 不再自动记账，用户可手动
+// 加入（source=api-manual，amount+unit 为用户填的金额/数量，cost 恒 0、
+// 不进 Muse 合计）；历史自动记录的 API 行 source=api-auto 保留不删，
+// 同样不进 Muse 合计。
 export const usageLog = sqliteTable("usage_log", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   kind: text("kind").notNull(),
   label: text("label").notNull(),
   cost: integer("cost").notNull(),
+  source: text("source", { enum: ["muse", "api-auto", "api-manual"] }).notNull().default("muse"),
+  amount: real("amount"),
+  unit: text("unit").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

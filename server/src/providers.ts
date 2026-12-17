@@ -130,9 +130,14 @@ function scrub(text: string, key: string): string {
 
 export class ProviderError extends Error {
   status?: number;
-  constructor(message: string, status?: number) {
+  // 超时类错误：调用方据此走「缩短提示词重试一次」并标注上游可能已计费
+  timeout?: boolean;
+  elapsedMs?: number;
+  constructor(message: string, status?: number, opts?: { timeout?: boolean; elapsedMs?: number }) {
     super(message);
     this.status = status;
+    this.timeout = opts?.timeout;
+    this.elapsedMs = opts?.elapsedMs;
   }
 }
 
@@ -161,8 +166,40 @@ function httpErrorMessage(status: number, bodyText: string, key: string): string
   return `${head}（HTTP ${status}${detail ? `：${detail}` : ""}）`;
 }
 
+/* 超时口径（2026-12-17 修「The operation was aborted」类故障）：
+   旧实现是单点硬超时且只管到响应头——文本非流式等整篇生成完才回，
+   中转站慢一点就被自己掐断，英文 AbortError 原样贴到节点上；响应头
+   到了但响应体卡住时反而没人管。新口径双计时、全程覆盖响应体：
+   - idleMs：连续无任何字节的上限（流式文本有字在出就不算超时）；
+   - totalMs：单次请求总上限（防无限拖住 action）。
+   文本走流式（stream:true）逐块收字，空闲 45 秒/总 300 秒；图片等
+   同步生成无流可看，空闲放宽到接近总上限；异步提交只等任务号，
+   90 秒足够；轮询 30 秒；下载结果按字节流重置空闲。超时一律翻译成
+   中文并记录实际耗时，绝不把英文 AbortError 贴给用户。 */
+export type FetchTimeouts = { idleMs: number; totalMs: number; label: string };
+
+const T = {
+  textStream: { idleMs: 45_000, totalMs: 300_000, label: "文本生成" },
+  imageSync: { idleMs: 270_000, totalMs: 300_000, label: "图片生成" },
+  audioSync: { idleMs: 210_000, totalMs: 240_000, label: "音频生成" },
+  submitAsync: { idleMs: 90_000, totalMs: 90_000, label: "任务提交" },
+  poll: { idleMs: 30_000, totalMs: 30_000, label: "任务查询" },
+  download: { idleMs: 60_000, totalMs: 300_000, label: "结果下载" },
+  probe: { idleMs: 15_000, totalMs: 15_000, label: "连接检测" },
+  modelList: { idleMs: 45_000, totalMs: 60_000, label: "模型列表" },
+} satisfies Record<string, FetchTimeouts>;
+
+function timeoutError(t: FetchTimeouts, startedAt: number, idleHit: boolean): ProviderError {
+  const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+  return new ProviderError(
+    `API ${t.label}超时：已等待 ${elapsedSec} 秒${idleHit ? `仍无响应（空闲上限 ${Math.round(t.idleMs / 1000)} 秒）` : `超过总上限 ${Math.round(t.totalMs / 1000)} 秒`}，请求已中止。没有改走 Muse；上游可能已计费，请以服务商账单为准，可缩短提示词后重试`,
+    undefined,
+    { timeout: true, elapsedMs: Date.now() - startedAt },
+  );
+}
+
 type SafeFetchOpts = {
-  timeoutMs?: number;
+  timeouts: FetchTimeouts;
   // 只有目标主机与配置主机一致（或 fal 官方域）时才允许带 Key
   authHeaders?: Record<string, string>;
   authHost?: string;
@@ -179,10 +216,36 @@ function hostAllowedForAuth(host: string, authHost: string | undefined, kind: Pr
   return false;
 }
 
-async function safeFetch(rawUrl: string, init: RequestInit, opts: SafeFetchOpts = {}): Promise<Response> {
+// 一次出站请求的句柄：响应头拿到后，响应体必须经 readChunks/readTextBody/
+// readBytesBody 读取——空闲/总计时覆盖到最后一个字节，读完或出错自动清理。
+type SafeResponse = {
+  res: Response;
+  timeouts: FetchTimeouts;
+  startedAt: number;
+  controller: AbortController;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  totalTimer: ReturnType<typeof setTimeout> | null;
+  timedOutIdle: boolean;
+  timedOutTotal: boolean;
+};
+
+function armIdleTimer(h: SafeResponse): void {
+  if (h.idleTimer) clearTimeout(h.idleTimer);
+  h.idleTimer = setTimeout(() => { h.timedOutIdle = true; h.controller.abort(); }, h.timeouts.idleMs);
+}
+
+function clearTimers(h: SafeResponse): void {
+  if (h.idleTimer) clearTimeout(h.idleTimer);
+  if (h.totalTimer) clearTimeout(h.totalTimer);
+  h.idleTimer = null;
+  h.totalTimer = null;
+}
+
+async function safeFetch(rawUrl: string, init: RequestInit, opts: SafeFetchOpts): Promise<SafeResponse> {
   let current = rawUrl;
   let method = init.method ?? "GET";
   let body = init.body;
+  const startedAt = Date.now();
   for (let hop = 0; hop <= 3; hop++) {
     const check = checkOutboundUrl(current);
     if (!check.ok || !check.url) throw new ProviderError(check.error ?? "地址不合法");
@@ -191,35 +254,115 @@ async function safeFetch(rawUrl: string, init: RequestInit, opts: SafeFetchOpts 
     if (sendAuth) {
       for (const [k, v] of Object.entries(opts.authHeaders ?? {})) headers.set(k, v);
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 60_000);
+    const h: SafeResponse = {
+      res: undefined as unknown as Response,
+      timeouts: opts.timeouts, startedAt,
+      controller: new AbortController(),
+      idleTimer: null, totalTimer: null, timedOutIdle: false, timedOutTotal: false,
+    };
+    const remainingTotal = opts.timeouts.totalMs - (Date.now() - startedAt);
+    if (remainingTotal <= 0) throw timeoutError(opts.timeouts, startedAt, false);
+    h.totalTimer = setTimeout(() => { h.timedOutTotal = true; h.controller.abort(); }, remainingTotal);
+    armIdleTimer(h);
     let res: Response;
     try {
-      res = await fetch(current, { method, body, headers, redirect: "manual", signal: controller.signal });
+      res = await fetch(current, { method, body, headers, redirect: "manual", signal: h.controller.signal });
     } catch (e) {
+      clearTimers(h);
+      if (h.timedOutIdle || h.timedOutTotal) throw timeoutError(opts.timeouts, startedAt, h.timedOutIdle);
       const name = e instanceof Error ? e.name : "";
-      if (name === "AbortError") {
-        throw new ProviderError(`请求超时（${Math.round((opts.timeoutMs ?? 60_000) / 1000)} 秒无响应），可重试`);
-      }
+      if (name === "AbortError") throw timeoutError(opts.timeouts, startedAt, true);
       const msg = e instanceof Error ? e.message : String(e);
       const code = msg.match(/\b(ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|CERT_[A-Z_]+|ERR_[A-Z_]+)\b/)?.[1];
       throw new ProviderError(`连不上服务商${code ? `（网络错误 ${code}）` : ""}，请核对 Base URL 与网络后重试`);
-    } finally {
-      clearTimeout(timer);
     }
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
-      if (!loc) return res;
-      current = new URL(loc, current).toString();
-      if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
-        method = "GET";
-        body = undefined;
+      if (loc) {
+        // 重定向响应体不用读：取消掉并清计时，下一跳重新计时（总上限仍从首跳算）
+        await res.body?.cancel().catch(() => undefined);
+        clearTimers(h);
+        current = new URL(loc, current).toString();
+        if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+          method = "GET";
+          body = undefined;
+        }
+        continue;
       }
-      continue;
     }
-    return res;
+    h.res = res;
+    return h;
   }
   throw new ProviderError("服务商重定向次数过多，已停止");
+}
+
+// 逐块读响应体：每收到一块重置空闲计时；超时/断流翻译成中文错误。
+async function* readChunks(h: SafeResponse): AsyncGenerator<Uint8Array> {
+  const reader = h.res.body?.getReader();
+  if (!reader) { clearTimers(h); return; }
+  // 读竞速 abort 信号：个别运行时/中转的响应体流不随 signal 中断，
+  // 只靠 controller.abort() 可能永远等不到下一块。
+  const aborted = new Promise<never>((_, reject) => {
+    if (h.controller.signal.aborted) reject(new Error("AbortError"));
+    else h.controller.signal.addEventListener("abort", () => reject(new Error("AbortError")), { once: true });
+  });
+  aborted.catch(() => undefined);
+  try {
+    for (;;) {
+      let chunk: { done: boolean; value?: Uint8Array };
+      try {
+        chunk = await Promise.race([reader.read(), aborted]);
+      } catch (e) {
+        if (h.timedOutIdle || h.timedOutTotal) throw timeoutError(h.timeouts, h.startedAt, h.timedOutIdle);
+        const name = e instanceof Error ? e.name : "";
+        if (name === "AbortError") throw timeoutError(h.timeouts, h.startedAt, true);
+        throw new ProviderError(`API ${h.timeouts.label}连接中断（已等待 ${Math.max(1, Math.round((Date.now() - h.startedAt) / 1000))} 秒），没有改走 Muse；上游可能已计费，可重试`);
+      }
+      if (chunk.done) return;
+      if (chunk.value?.length) {
+        armIdleTimer(h);
+        yield chunk.value;
+      }
+    }
+  } finally {
+    clearTimers(h);
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+async function readTextBody(h: SafeResponse, maxBytes = 8 * 1024 * 1024): Promise<string> {
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of readChunks(h)) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      h.controller.abort();
+      throw new ProviderError(`服务商返回内容过大（超过 ${Math.round(maxBytes / 1048576)}MB），已中止读取`);
+    }
+    parts.push(chunk);
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const part of parts) { buf.set(part, off); off += part.length; }
+  return new TextDecoder().decode(buf);
+}
+
+async function readBytesBody(h: SafeResponse, maxBytes: number): Promise<Uint8Array> {
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of readChunks(h)) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      h.controller.abort();
+      throw new ProviderError(`生成结果文件过大（超过 ${Math.round(maxBytes / 1048576)}MB），超过本画布接收上限`);
+    }
+    parts.push(chunk);
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const part of parts) { buf.set(part, off); off += part.length; }
+  return buf;
 }
 
 function authHeadersFor(p: ProviderConfig): Record<string, string> {
@@ -240,24 +383,127 @@ async function fetchJson(
   p: ProviderConfig,
   url: string,
   init: RequestInit,
-  timeoutMs = 60_000,
+  timeouts: FetchTimeouts,
 ): Promise<{ status: number; json: Record<string, unknown> }> {
-  const res = await safeFetch(url, {
+  const h = await safeFetch(url, {
     ...init,
     headers: { "Content-Type": "application/json", ...(init.headers as Record<string, string> | undefined) },
-  }, { timeoutMs, authHeaders: authHeadersFor(p), authHost: baseHost(p), kind: p.kind });
-  const text = await res.text().catch(() => "");
-  if (!res.ok) throw new ProviderError(httpErrorMessage(res.status, text, p.apiKey), res.status);
+  }, { timeouts, authHeaders: authHeadersFor(p), authHost: baseHost(p), kind: p.kind });
+  const text = await readTextBody(h);
+  if (!h.res.ok) throw new ProviderError(httpErrorMessage(h.res.status, text, p.apiKey), h.res.status);
   try {
     const json = JSON.parse(text) as unknown;
     if (!json || typeof json !== "object" || Array.isArray(json)) {
       throw new ProviderError("服务商返回格式异常：不是 JSON 对象");
     }
-    return { status: res.status, json: json as Record<string, unknown> };
+    return { status: h.res.status, json: json as Record<string, unknown> };
   } catch (e) {
     if (e instanceof ProviderError) throw e;
     throw new ProviderError(`服务商返回格式异常：不是有效 JSON（${scrub(text.replace(/\s+/g, " ").slice(0, 120), p.apiKey)}）`);
   }
+}
+
+// OpenAI 兼容文本流式：stream:true 逐块收字，空闲计时靠新字重置——
+// 长交付只要还在出字就不会被掐断，真卡死 45 秒才判超时。中转站若
+// 忽略 stream 直接回整段 JSON，照旧解析；若明确拒绝 stream 参数
+// （400 且提到 stream），退回非流式再试一次（被拒的请求未生成，
+// 不产生重复计费）。流中途断开/超时不自动重发，交调用方缩短重试。
+async function openAiTextStream(
+  p: ProviderConfig,
+  base: string,
+  model: string,
+  prompt: string,
+  refs: string[],
+  timeouts: FetchTimeouts,
+): Promise<string> {
+  const messages = [
+    { role: "system", content: "你是短视频编剧助手，输出简体中文，不要解释过程。输出精简完整、避免冗长重复；除非任务明确要求长文，控制在约 3000 字内。" },
+    {
+      role: "user",
+      // 带参考图时走视觉输入（反推提示词/参考图分析）：文本模型需支持视觉，
+      // 不支持时服务商会如实报错，不悄悄改走 Muse。
+      content: refs.length
+        ? [
+            { type: "text", text: prompt },
+            ...refs.map((url) => ({ type: "image_url", image_url: { url } })),
+          ]
+        : prompt,
+    },
+  ];
+  const url = joinUrl(base, "chat/completions");
+  const h = await safeFetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({ model, messages, temperature: 0.7, stream: true }),
+  }, { timeouts, authHeaders: authHeadersFor(p), authHost: baseHost(p), kind: p.kind });
+  if (!h.res.ok) {
+    const text = await readTextBody(h).catch(() => "");
+    if ((h.res.status === 400 || h.res.status === 422) && /stream/i.test(text)) {
+      const { json } = await fetchJson(p, url, {
+        method: "POST",
+        body: JSON.stringify({ model, messages, temperature: 0.7 }),
+      }, timeouts);
+      const result = extractResult("text", json);
+      if (!result?.text) throw new ProviderError("服务商返回格式异常：chat/completions 响应里没有 choices 文本");
+      return result.text;
+    }
+    throw new ProviderError(httpErrorMessage(h.res.status, text, p.apiKey), h.res.status);
+  }
+  const contentType = h.res.headers.get("content-type") ?? "";
+  if (!contentType.includes("text/event-stream")) {
+    // 中转站忽略 stream、整段回 JSON：按非流式解析（响应体仍受空闲/总超时管）
+    const text = await readTextBody(h);
+    let json: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not object");
+      json = parsed as Record<string, unknown>;
+    } catch {
+      throw new ProviderError(`服务商返回格式异常：不是有效 JSON（${scrub(text.replace(/\s+/g, " ").slice(0, 120), p.apiKey)}）`);
+    }
+    const result = extractResult("text", json);
+    if (!result?.text) throw new ProviderError("服务商返回格式异常：chat/completions 响应里没有 choices 文本");
+    return result.text;
+  }
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let out = "";
+  const consumeLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) return;
+    const data = trimmed.slice(5).trim();
+    if (!data || data === "[DONE]") return;
+    try {
+      const j = JSON.parse(data) as Record<string, unknown>;
+      const choices = j.choices;
+      if (Array.isArray(choices)) {
+        const first = choices[0] as Record<string, unknown> | undefined;
+        const delta = first?.delta as Record<string, unknown> | undefined;
+        const piece = typeof delta?.content === "string" ? delta.content
+          : typeof first?.text === "string" ? first.text : "";
+        out += piece;
+      } else if (typeof j.output_text === "string") {
+        out += j.output_text;
+      }
+    } catch { /* 单行解析失败跳过，不因此丢整段 */ }
+  };
+  for await (const chunk of readChunks(h)) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let idx = buffer.indexOf("\n");
+    while (idx >= 0) {
+      consumeLine(buffer.slice(0, idx));
+      buffer = buffer.slice(idx + 1);
+      idx = buffer.indexOf("\n");
+    }
+    if (out.length > 200_000) {
+      h.controller.abort();
+      break;
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) consumeLine(buffer);
+  if (!out.trim()) throw new ProviderError("服务商返回格式异常：流式响应里没有收到文本内容");
+  return out;
 }
 
 /* ================= 结果提取 ================= */
@@ -377,6 +623,31 @@ export type GenerateParams = {
   lastFrameDataUri?: string;
 };
 
+// 长提示词限长：超限时保留头尾、中间截断并明示，避免整包塞给上游
+// 拖慢生成甚至触发超时。文本 16000 字、图片/视频 6000 字、音频 4000 字。
+const PROMPT_CAPS: Record<Modality, number> = { text: 16_000, image: 6_000, video: 6_000, audio: 4_000 };
+export function capPrompt(prompt: string, modality: Modality): string {
+  const cap = PROMPT_CAPS[modality];
+  if (prompt.length <= cap) return prompt;
+  const head = Math.floor(cap * 0.7);
+  const tail = cap - head - 40;
+  return `${prompt.slice(0, head)}\n……（中间过长内容已截断，共 ${prompt.length} 字）……\n${prompt.slice(-tail)}`;
+}
+
+// 超时后缩短重试用：压到原来的四成左右（上限 4000 字），头尾都留。
+export function shortenPrompt(prompt: string, modality: Modality): string {
+  const target = Math.min(4_000, Math.max(800, Math.floor(prompt.length * 0.4)));
+  if (prompt.length <= target) {
+    return modality === "text"
+      ? `${prompt}\n\n（请精简输出，控制在约 1500 字内，只给最终结果。）`
+      : prompt;
+  }
+  const head = Math.floor(target * 0.7);
+  const tail = target - head - 40;
+  const cut = `${prompt.slice(0, head)}\n……（已缩短重试，中间内容省略）……\n${prompt.slice(-tail)}`;
+  return modality === "text" ? `${cut}\n\n（请精简输出，控制在约 1500 字内，只给最终结果。）` : cut;
+}
+
 function aspectOf(o?: string): string {
   return o === "portrait" ? "9:16" : o === "square" ? "1:1" : "16:9";
 }
@@ -392,7 +663,9 @@ export async function submitGeneration(
   modality: Modality,
   model: string,
   params: GenerateParams,
+  timeoutOverride?: FetchTimeouts,
 ): Promise<SubmitOutcome> {
+  params = { ...params, prompt: capPrompt(params.prompt, modality) };
   if (!p.enabled) throw new ProviderError(`服务商「${p.name}」已停用，请在「模型分类 / API」里启用或改选 Muse 原生`);
   if (!p.apiKey) throw new ProviderError(`服务商「${p.name}」还没配置 API Key，请到「模型分类 / API」面板填写后再生成`);
   if (!model) throw new ProviderError(`服务商「${p.name}」还没设置${MODALITY_LABEL[modality]}模型名，请在「模型分类 / API」面板填写默认模型，或在节点里临时填模型名`);
@@ -404,30 +677,8 @@ export async function submitGeneration(
 
   if (p.kind === "openai") {
     if (modality === "text") {
-      const { json } = await fetchJson(p, joinUrl(base, "chat/completions"), {
-        method: "POST",
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: "system", content: "你是短视频编剧助手，输出简体中文，不要解释过程。" },
-            {
-              role: "user",
-              // 带参考图时走视觉输入（反推提示词/参考图分析）：文本模型需支持视觉，
-              // 不支持时服务商会如实报错，不悄悄改走 Muse。
-              content: refs.length
-                ? [
-                    { type: "text", text: params.prompt },
-                    ...refs.map((url) => ({ type: "image_url", image_url: { url } })),
-                  ]
-                : params.prompt,
-            },
-          ],
-          temperature: 0.7,
-        }),
-      }, 120_000);
-      const result = extractResult("text", json);
-      if (!result) throw new ProviderError("服务商返回格式异常：chat/completions 响应里没有 choices 文本");
-      return { state: "done", result };
+      const text = await openAiTextStream(p, base, model, params.prompt, refs, timeoutOverride ?? T.textStream);
+      return { state: "done", result: { text } };
     }
     if (modality === "image") {
       const { json } = await fetchJson(p, joinUrl(base, "images/generations"), {
@@ -437,23 +688,23 @@ export async function submitGeneration(
           ...(firstRef ? { image_url: firstRef } : {}),
           ...(refs.length > 1 ? { image_urls: refs } : {}),
         }),
-      }, 180_000);
+      }, timeoutOverride ?? T.imageSync);
       const result = extractResult("image", json);
       if (!result) throw new ProviderError("服务商返回格式异常：images/generations 响应里没有 data 图片（url 或 b64_json）");
       return { state: "done", result };
     }
     if (modality === "audio") {
-      const res = await safeFetch(joinUrl(base, "audio/speech"), {
+      const h = await safeFetch(joinUrl(base, "audio/speech"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model, input: params.prompt.slice(0, 4000), voice: "alloy", response_format: "mp3" }),
-      }, { timeoutMs: 120_000, authHeaders: authHeadersFor(p), authHost: baseHost(p), kind: p.kind });
-      if (!res.ok) throw new ProviderError(httpErrorMessage(res.status, await res.text().catch(() => ""), p.apiKey), res.status);
-      const buf = new Uint8Array(await res.arrayBuffer());
+      }, { timeouts: timeoutOverride ?? T.audioSync, authHeaders: authHeadersFor(p), authHost: baseHost(p), kind: p.kind });
+      if (!h.res.ok) throw new ProviderError(httpErrorMessage(h.res.status, await readTextBody(h).catch(() => ""), p.apiKey), h.res.status);
+      const buf = await readBytesBody(h, 32 * 1024 * 1024);
       if (!buf.length) throw new ProviderError("服务商返回了空音频");
       let bin = "";
       for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-      return { state: "done", result: { mediaB64: btoa(bin), contentType: res.headers.get("content-type") ?? "audio/mpeg" } };
+      return { state: "done", result: { mediaB64: btoa(bin), contentType: h.res.headers.get("content-type") ?? "audio/mpeg" } };
     }
     // video：OpenAI 风格异步 /videos
     const { json } = await fetchJson(p, joinUrl(base, "videos"), {
@@ -461,11 +712,11 @@ export async function submitGeneration(
       body: JSON.stringify({
         model,
         prompt: params.prompt,
-        seconds: String(Math.max(1, Math.min(30, Math.round(params.duration ?? 10)))),
+        seconds: String(Math.max(1, Math.min(30, Math.round(params.duration ?? 30)))),
         size: openAiVideoSize(params.orientation),
         ...(firstRef ? { image_url: firstRef } : {}),
       }),
-    }, 60_000);
+    }, timeoutOverride ?? T.submitAsync);
     const doneNow = extractResult("video", json);
     if (doneNow && isDoneStatus(statusOf(json))) return { state: "done", result: doneNow };
     const id = asString(json.id) ?? asString(json.task_id);
@@ -481,12 +732,12 @@ export async function submitGeneration(
       if (firstRef) input.image_url = firstRef;
       if (refs.length > 1) input.image_urls = refs;
       if (params.lastFrameDataUri) input.tail_image_url = params.lastFrameDataUri;
-      if (modality === "video" && params.duration) input.duration = String(Math.round(params.duration));
+      if (modality === "video" && params.duration) input.duration = String(Math.max(1, Math.min(30, Math.round(params.duration))));
     }
     const { json } = await fetchJson(p, joinUrl(base, model), {
       method: "POST",
       body: JSON.stringify(input),
-    }, 60_000);
+    }, timeoutOverride ?? T.submitAsync);
     const statusUrl = asString(json.status_url) ?? "";
     const responseUrl = asString(json.response_url) ?? "";
     const requestId = asString(json.request_id) ?? asString(json.id) ?? "";
@@ -505,13 +756,13 @@ export async function submitGeneration(
       input.aspect_ratio = aspectOf(params.orientation);
       if (firstRef) input.image = firstRef;
       if (params.lastFrameDataUri) input.last_frame_image = params.lastFrameDataUri;
-      if (modality === "video" && params.duration) input.duration = Math.round(params.duration);
+      if (modality === "video" && params.duration) input.duration = Math.max(1, Math.min(30, Math.round(params.duration)));
     }
     const colon = model.lastIndexOf(":");
     const isVersion = colon > 0 && /^[a-f0-9]{32,}$/i.test(model.slice(colon + 1));
     const url = isVersion ? joinUrl(base, "predictions") : joinUrl(base, `models/${model}/predictions`);
     const payload = isVersion ? { version: model.slice(colon + 1), input } : { input };
-    const { json } = await fetchJson(p, url, { method: "POST", body: JSON.stringify(payload) }, 60_000);
+    const { json } = await fetchJson(p, url, { method: "POST", body: JSON.stringify(payload) }, timeoutOverride ?? T.submitAsync);
     const st = statusOf(json);
     if (isFailedStatus(st)) throw new ProviderError(`Replicate 任务失败：${errorOf(json, p.apiKey) || st}`);
     if (isDoneStatus(st)) {
@@ -541,7 +792,7 @@ export async function submitGeneration(
       prompt: params.prompt,
       orientation: params.orientation ?? "landscape",
       aspect_ratio: aspectOf(params.orientation),
-      duration: params.duration,
+      duration: params.duration ? Math.max(1, Math.min(30, Math.round(params.duration))) : undefined,
       camera: params.camera,
       resolution: params.resolution,
       image_url: firstRef,
@@ -549,7 +800,7 @@ export async function submitGeneration(
       first_frame_url: params.firstFrameDataUri,
       last_frame_url: params.lastFrameDataUri,
     }),
-  }, modality === "video" ? 60_000 : 180_000);
+  }, timeoutOverride ?? (modality === "video" ? T.submitAsync : modality === "image" ? T.imageSync : modality === "audio" ? T.audioSync : { idleMs: 270_000, totalMs: 300_000, label: "文本生成" }));
   const st = statusOf(json);
   if (isFailedStatus(st)) throw new ProviderError(`自定义接口任务失败：${errorOf(json, p.apiKey) || st}`);
   const result = extractResult(modality, json)
@@ -573,18 +824,18 @@ export async function pollGeneration(
   if (!job.statusUrl && !job.responseUrl) throw new ProviderError("任务缺少轮询地址，无法继续查询，请重新生成");
   if (p.kind === "fal") {
     if (job.statusUrl) {
-      const { json } = await fetchJson(p, job.statusUrl, { method: "GET" }, 30_000);
+      const { json } = await fetchJson(p, job.statusUrl, { method: "GET" }, T.poll);
       const st = statusOf(json);
       if (isFailedStatus(st)) throw new ProviderError(`fal 任务失败：${errorOf(json, p.apiKey) || st}`);
       if (!isDoneStatus(st)) return { state: "pending", ...job };
     }
     const target = job.responseUrl || job.statusUrl;
-    const { json } = await fetchJson(p, target, { method: "GET" }, 30_000);
+    const { json } = await fetchJson(p, target, { method: "GET" }, T.poll);
     const result = extractResult(modality, json);
     if (!result) throw new ProviderError("服务商返回格式异常：fal 任务已完成，但结果里没有可用字段");
     return { state: "done", result };
   }
-  const { json } = await fetchJson(p, job.statusUrl, { method: "GET" }, 30_000);
+  const { json } = await fetchJson(p, job.statusUrl, { method: "GET" }, T.poll);
   const st = statusOf(json);
   if (isFailedStatus(st)) {
     throw new ProviderError(`第三方任务失败：${errorOf(json, p.apiKey) || st}`);
@@ -615,21 +866,24 @@ export async function downloadMedia(
   const isOwnHost = (() => {
     try { return new URL(url).hostname.toLowerCase() === baseHost(p); } catch { return false; }
   })();
-  const res = await safeFetch(url, { method: "GET" }, {
-    timeoutMs: 120_000,
+  const h = await safeFetch(url, { method: "GET" }, {
+    timeouts: T.download,
     authHeaders: isOwnHost ? authHeadersFor(p) : undefined,
     authHost: baseHost(p),
     kind: p.kind,
   });
-  if (!res.ok) {
-    throw new ProviderError(`下载生成结果失败（HTTP ${res.status}），可重试生成`);
+  if (!h.res.ok) {
+    await readTextBody(h).catch(() => "");
+    throw new ProviderError(`下载生成结果失败（HTTP ${h.res.status}），可重试生成`);
   }
-  const len = Number(res.headers.get("content-length") ?? 0);
-  if (len > maxBytes) throw new ProviderError(`生成结果文件过大（约 ${Math.round(len / 1048576)}MB），超过本画布接收上限`);
-  const buf = new Uint8Array(await res.arrayBuffer());
+  const len = Number(h.res.headers.get("content-length") ?? 0);
+  if (len > maxBytes) {
+    h.controller.abort();
+    throw new ProviderError(`生成结果文件过大（约 ${Math.round(len / 1048576)}MB），超过本画布接收上限`);
+  }
+  const buf = await readBytesBody(h, maxBytes);
   if (!buf.length) throw new ProviderError("下载到的生成结果是空文件");
-  if (buf.length > maxBytes) throw new ProviderError(`生成结果文件过大（约 ${Math.round(buf.length / 1048576)}MB），超过本画布接收上限`);
-  return { bytes: buf, contentType: res.headers.get("content-type") ?? "application/octet-stream" };
+  return { bytes: buf, contentType: h.res.headers.get("content-type") ?? "application/octet-stream" };
 }
 
 /* ================= 测试连接 ================= */
@@ -664,14 +918,15 @@ export async function testConnection(p: ProviderConfig, modelId?: string): Promi
     }
   } else { url = base; what = "健康检查 GET Base URL"; }
   try {
-    const res = await safeFetch(url, { method: "GET" }, {
-      timeoutMs: 15_000,
+    const h = await safeFetch(url, { method: "GET" }, {
+      timeouts: T.probe,
       authHeaders: authHeadersFor(p),
       authHost: p.kind === "fal" && url.startsWith("https://api.fal.ai") ? "api.fal.ai" : baseHost(p),
       kind: p.kind,
     });
     const latencyMs = Date.now() - started;
-    const text = await res.text().catch(() => "");
+    const text = await readTextBody(h).catch(() => "");
+    const res = h.res;
     if (!res.ok) {
       return { ok: false, status: res.status, latencyMs, message: `${what} 失败：${httpErrorMessage(res.status, text, p.apiKey)}` };
     }
@@ -778,7 +1033,7 @@ function versionScore(id: string): number {
 function seriesKey(id: string): string {
   return id.toLowerCase()
     .replace(/[-_ ]?(20\d{6}|20\d{2}[-_]\d{2}[-_]\d{2})/g, "")
-    // 变体后缀不算新系列：example-image-2.6-flare 与 example-image-2.6 同系列比版本
+    // 变体后缀不算新系列：某图片模型-flare 与 某图片模型 同系列比版本
     .replace(/[-_ ](flare|sunburst|pro|flash|mini|turbo|lite|max|ultra|超分|高清|快速|无限制|完全无限制)+$/g, "")
     .replace(/^(无限制|完全无限制)[-_ ]/g, "")
     .replace(/v?\d+(?:\.\d+)*/g, "#")
@@ -820,7 +1075,7 @@ function finalizeModels(raw: { id: string; ownedBy?: string; created?: number; m
     (m.isLatestInSeries ? 1e15 : 0) + (m.created ?? 0) * 1000 + versionScore(m.id);
   models.sort((a, b) => rank(b) - rank(a) || a.id.localeCompare(b.id));
   // 每类「选最新」：优先主系列（同系列变体最多）的最新版，避免跨系列
-  // 版本号硬比（如 Nano-banana-3 与 example-image-2.6 不可比）选错家族。
+  // 版本号硬比（如 某图片模型B 与 某图片模型 不可比）选错家族。
   const groupSize = new Map<string, number>();
   for (const [key, group] of groups) groupSize.set(key, group.length);
   const latestByCategory: Partial<Record<Modality, string>> = {};
@@ -927,15 +1182,15 @@ export async function listProviderModels(p: ProviderConfig): Promise<ModelListRe
       let status = 0;
       // Replicate 等分页列表最多跟 5 页，next 仍过 SSRF 校验、只对配置主机带 Key
       for (let page = 0; page < 5 && url; page++) {
-        const res = await safeFetch(url, { method: "GET" }, {
-          timeoutMs: 45_000,
+        const h = await safeFetch(url, { method: "GET" }, {
+          timeouts: T.modelList,
           authHeaders: authHeadersFor(p),
           authHost: cand.authHost,
           kind: p.kind,
         });
-        status = res.status;
-        const text = await res.text().catch(() => "");
-        if (!res.ok) throw new ProviderError(httpErrorMessage(res.status, text, p.apiKey), res.status);
+        status = h.res.status;
+        const text = await readTextBody(h).catch(() => "");
+        if (!h.res.ok) throw new ProviderError(httpErrorMessage(h.res.status, text, p.apiKey), h.res.status);
         let json: Record<string, unknown>;
         try {
           const parsed = JSON.parse(text) as unknown;

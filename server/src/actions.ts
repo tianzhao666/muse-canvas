@@ -5,11 +5,11 @@
 // （privileged searchWebImages 下载转存到 blobs），候选落 canvas.materialCandidates，
 // 点选或对话指令插入为普通节点（网络图带 sourceUrl/sourceLabel 出处标注）。
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { privilegedContracts } from "@space/privileged";
 import {
-checkOutboundUrl, downloadMedia, listProviderModels, modelFor, pollGeneration, submitGeneration, testConnection,
+checkOutboundUrl, downloadMedia, listProviderModels, modelFor, pollGeneration, shortenPrompt, submitGeneration, testConnection,
 MODALITY_LABEL, PROVIDER_KIND_LABEL, ProviderError,
 type Modality, type ProviderConfig, type ProviderKind, type ProviderResult,
 } from "./providers";
@@ -19,7 +19,38 @@ export const COSTS = { image: 10, video: 60, agent: 2, aiText: 2 } as const;
 // 构建标识：服务端经 getState 返回，客户端内置同一常量比对——不一致说明
 // 页面还在用缓存的旧版 bundle，界面会明确提示关闭重开，而不是让用户对着
 // 旧错误猜。改动生成链路时同步更新这里与 App.tsx 的 CLIENT_BUILD_STAMP。
-export const BUILD_STAMP = "2026-12-16.13";
+export const BUILD_STAMP = "2026-12-17.5";
+
+// 共享视觉核心 Skill（与客户端 SHARED_VISUAL_CORE_CONTENT 同步）：借鉴
+// 热门视频/图片 Skill 的方法自写精简规则，只补已有提示词优化 8 维度、
+// 角色一致性三视图逐字 RGB、长视频连贯、motion_design 没有的镜头卡、
+// 电影术语与六段式骨架，重叠处以已有规则为准、不重复注入。适配 Muse
+// 自家最新模型（视频单条约 30 秒一段直出、>30 秒才分段；图片新模型
+// 同样按主体/构图/光线/风格/文字/参考图分工写）。默认启用为推荐套，
+// 用户停用后服务端绝不注入（含直达生图/@引用扩写链）。
+export const SHARED_VISUAL_CORE_ID = "builtin-shared-visual-core";
+export const SHARED_VISUAL_CORE_CONTENT = "适配 Muse 自家最新模型，按本轮模态只取相关段，不整包复述。防冲突优先级：用户本轮要求＞已有提示词优化 8 维度 / 角色一致性三视图逐字 RGB 锁定 / 长视频连贯 / motion_design＞本核心补充；重叠处不重复注入。视频：单条约 30 秒一段直出，总时长>30 秒才分段。六段式骨架：①时长与画幅 ②主体锁定（外观/服装/左右特征逐字复用）③场景三层（前景/主体层/背景）④0–30 节拍 0–6/6–15/15–24/24–30 秒（更短等比缩放）⑤镜头语言 ⑥声音/对白与硬约束。镜头卡按功能选：开场推近、跟随、环绕、拉远收尾、卡点转场、特写情绪；每段主运镜≤2 种、一个主动作清晰，动作起止与方向连续。电影术语精简：景别/角度、dolly/arc/crane、rim light/golden hour/volumetric light、三分法/引导线/负空间、teal-orange 等；技术词≤8，光线与时段天气一致，风格/色彩/情绪同向，不堆同义词。图片（新模型同样适用）：按主体/构图/光线/风格/文字渲染/参考图分工写；有文字逐字给出并留版式空间，无文字明确 no text, no watermark；参考图逐张注明管脸/服装/场景/构图哪一项；三视图保留系统四联防误判模板，不改版式。质检：抽帧查脸/手/道具/文字/左右特征，段内连贯优先于炫技运镜，发现漂移只改一个变量重做。借鉴来源（规则自写、未整段复制）：video-shotcraft（Apache-2.0，只借镜头配方，不引入 Remotion）；muse-video-prompt-skill（MIT，六段式）；smixs/visual-skills（CC BY 4.0，Serge Shima — github.com/smixs/visual-skills）；cinematic-video-prompt-skill（MIT，电影术语）；universal-video-skills（MIT，十件套方法）。";
+// 直达扩写链只带对应模态的精简段，防整包注入拖慢文本 API。
+const SHARED_VISUAL_CORE_IMAGE_HINT = "共享视觉核心（图片段）：按主体/构图/光线/风格/文字渲染/参考图分工分层写；电影技术词≤8，光线与时段天气一致，风格/色彩/情绪同向；有文字逐字写清并留版式空间，无文字带 no text, no watermark；三视图只写角色外观、版式由系统模板注入。";
+const SHARED_VISUAL_CORE_VIDEO_HINT = "共享视觉核心（视频段）：按六段式写——时长画幅/主体锁定/场景三层（前景/主体层/背景）/0–30 节拍（0–6/6–15/15–24/24–30 秒，更短等比）/镜头语言/声音对白与硬约束；镜头卡按功能选（开场推近/跟随/环绕/拉远收尾/卡点转场/特写情绪），每段主运镜≤2 种、一个主动作清晰；电影技术词≤8，光线与时段天气一致，风格/色彩/情绪同向。";
+
+// 单段视频时长口径（2026-12-17 主人确认新模型能力）：Muse 原生单条
+// 一次可生成约 30 秒。30 秒内默认一段直出（1 个视频节点、不拆段、
+// 不合成）；总时长 >30 秒才分段，每段 ≤30 秒（60 秒=2×30、90 秒=3×30），
+// 单批最多 6 段（约 180 秒），超批等用户确认下一批。新建视频节点默认
+// 30 秒，节点上可改选更短时长；存量节点时长不回写、不动已有成片。
+export const SINGLE_CLIP_MAX_SECONDS = 30;
+export const DEFAULT_VIDEO_SECONDS = 30;
+export const MAX_SEGMENTS_PER_BATCH = 6;
+// 30 秒单段提示词的起承转合时间轴（按目标时长等比缩放）：单段内用
+// 节拍推进叙事，而不是把 30 秒拆成 3 条再拼接。
+export function clipBeatTimeline(seconds: number): string {
+  const t = Math.max(3, Math.min(SINGLE_CLIP_MAX_SECONDS, Math.round(seconds)));
+  const a = Math.max(1, Math.round(t * 0.2));
+  const b = Math.max(a + 1, Math.round(t * 0.5));
+  const c = Math.max(b + 1, Math.round(t * 0.8));
+  return `0–${a} 秒起（开场钩子、主体与场景建立）、${a}–${b} 秒承（动作推进、信息展开）、${b}–${c} 秒转（变化/高潮/反转）、${c}–${t} 秒合（收尾落点、结尾画面稳定停留）`;
+}
 
 // 节点版本历史：每次生成完成（及生成前已有产物）各留一份快照，
 // 只存资产引用与提示词，不复制媒体字节；回退即把引用切回旧版本。
@@ -248,14 +279,19 @@ const canvasSchema = z.object({
   materialCandidates: z.array(materialCandidateSchema).max(24).default([]),
   materialQuery: z.string().max(200).default(""),
   longVideoProject: longVideoProjectSchema.optional(),
-  // 额度防护开关（随项目走）：默认关——打开/刷新画布不自动续跑生成；
-  // frozen=导入画布冻结态，确认前任何自动生成都不发起。两者只经
-  // setAutoResume / 明确续跑动作修改，saveCanvas 与导入都会被服务端
-  // 覆盖/重置，画布 JSON 里写什么都不算数。
+  // 额度防护开关（随项目走）：2026-12-17 主人改定自动续跑默认开启，
+  // 打开/刷新画布自动接力「已确认/已代批批次」内待生成段，不用逐次点击；
+  // 默认开启只是偏好、不是批次授权——未授权批次仍停住报批，绝不因默认
+  // 开启新开批次。autoResumeExplicit 记录主人是否明确手动开关过：存量
+  // 项目无明确关闭记录时迁移为开启，明确关闭过的尊重关闭。
+  // frozen=导入画布冻结态，确认前任何自动生成都不发起。开关只经
+  // setAutoResume 修改，saveCanvas 与导入都会被服务端覆盖/重置。
   quotaGuard: z.object({
-    autoResumeEnabled: z.boolean().default(false),
+    autoResumeEnabled: z.boolean().default(true),
+    autoResumeExplicit: z.boolean().default(false),
+    autoResumeUpdatedAt: z.number().default(0),
     frozen: z.boolean().default(false),
-  }).default({ autoResumeEnabled: false, frozen: false }),
+  }).default({ autoResumeEnabled: true, autoResumeExplicit: false, autoResumeUpdatedAt: 0, frozen: false }),
   sessionStates: z.array(sessionProjectStateSchema).max(20).default([]),
   // 提示词收藏（随项目走）：一键套用到选中节点或 Agent 输入框
   promptFavorites: z.array(promptFavoriteSchema).max(100).default([]),
@@ -265,7 +301,7 @@ export type CanvasData = z.infer<typeof canvasSchema>;
 const emptyCanvas: CanvasData = {
   nodes: [], edges: [], presets: [], skills: [], background: "dots",
   materialCandidates: [], materialQuery: "", sessionStates: [], promptFavorites: [],
-  quotaGuard: { autoResumeEnabled: false, frozen: false },
+  quotaGuard: { autoResumeEnabled: true, autoResumeExplicit: false, autoResumeUpdatedAt: 0, frozen: false },
 };
 
 function uid(prefix: string): string {
@@ -553,26 +589,106 @@ function normalizeCanvas(canvas: CanvasData): CanvasData {
   };
   return {
     ...canvas,
+    // 存量迁移：没有明确手动开关记录的项目，自动续跑默认开启；
+    // 主人明确关闭过（explicit=true 且 enabled=false）则尊重关闭。
+    quotaGuard: canvas.quotaGuard.autoResumeExplicit
+      ? canvas.quotaGuard
+      : { ...canvas.quotaGuard, autoResumeEnabled: true },
     nodes: canvas.nodes.map(fix),
     presets: canvas.presets.map((preset) => ({ ...preset, nodes: preset.nodes.map(fix) })),
   };
 }
 
+// 画布 JSON 容错解析：任一字段超限（标题/提示词过长、节点数超限等）绝不能
+// 把整个项目解析成空画布——那会表现为「项目消失」，且下一次保存会把空画布
+// 写回、真把数据冲掉。先按 schema 上限截断/钳制再校验；仍失败则逐节点
+// 抢救能解析的节点与连线，宁可丢坏字段也不丢整个项目。
+function salvageCanvas(raw: unknown): CanvasData {
+  if (!raw || typeof raw !== "object") return emptyCanvas;
+  const obj = { ...(raw as Record<string, unknown>) };
+  const trunc = (v: unknown, max: number) => (typeof v === "string" ? v.slice(0, max) : v);
+  const fixNode = (n: unknown): unknown => {
+    if (!n || typeof n !== "object") return n;
+    const node = { ...(n as Record<string, unknown>) };
+    node.title = trunc(node.title, 120);
+    node.text = trunc(node.text, 20000);
+    node.prompt = trunc(node.prompt, 4000);
+    node.error = trunc(node.error, 500);
+    node.genInfo = trunc(node.genInfo, 600);
+    node.url = trunc(node.url, 600);
+    node.posterUrl = trunc(node.posterUrl, 600);
+    node.sourceUrl = trunc(node.sourceUrl, 1000);
+    node.sceneJson = trunc(node.sceneJson, 20000);
+    if (typeof node.w === "number") node.w = Math.min(900, Math.max(140, node.w));
+    if (Array.isArray(node.versions)) node.versions = node.versions.slice(-20);
+    if (Array.isArray(node.clips)) node.clips = node.clips.slice(0, 60);
+    return node;
+  };
+  if (Array.isArray(obj.nodes)) obj.nodes = obj.nodes.slice(0, 300).map(fixNode);
+  if (Array.isArray(obj.edges)) obj.edges = obj.edges.slice(0, 600);
+  if (Array.isArray(obj.presets)) obj.presets = obj.presets.slice(0, 30);
+  if (Array.isArray(obj.skills)) obj.skills = obj.skills.slice(0, 30);
+  if (Array.isArray(obj.materialCandidates)) obj.materialCandidates = obj.materialCandidates.slice(0, 24);
+  if (Array.isArray(obj.sessionStates)) obj.sessionStates = obj.sessionStates.slice(0, 20);
+  if (Array.isArray(obj.promptFavorites)) obj.promptFavorites = obj.promptFavorites.slice(0, 100);
+  const parsed = canvasSchema.safeParse(obj);
+  if (parsed.success) return normalizeCanvas(parsed.data);
+  const nodes = (Array.isArray(obj.nodes) ? obj.nodes : [])
+    .map((n) => nodeSchema.safeParse(n))
+    .filter((r) => r.success)
+    .map((r) => (r as { data: CanvasNode }).data);
+  const nodeIds = new Set(nodes.map((n) => n.id));
+  const edges = (Array.isArray(obj.edges) ? obj.edges : [])
+    .map((e) => edgeSchema.safeParse(e))
+    .filter((r) => r.success)
+    .map((r) => (r as { data: CanvasEdge }).data)
+    .filter((e) => nodeIds.has(e.from) && nodeIds.has(e.to));
+  return normalizeCanvas({ ...emptyCanvas, nodes, edges });
+}
+
 function parseCanvas(json: string): CanvasData {
   try {
-    const parsed = canvasSchema.safeParse(JSON.parse(json));
-    return parsed.success ? normalizeCanvas(parsed.data) : emptyCanvas;
+    const raw: unknown = JSON.parse(json);
+    const parsed = canvasSchema.safeParse(raw);
+    return parsed.success ? normalizeCanvas(parsed.data) : salvageCanvas(raw);
   } catch {
     return emptyCanvas;
   }
 }
 
-async function writeCanvas(ctx: Ctx, projectId: number, canvas: CanvasData, name?: string) {
+async function loadProjectById(ctx: Ctx, projectId: number) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.projects).where(eq(schema.projects.id, projectId)).limit(1);
+  return rows[0] ?? null;
+}
+
+// 后台回调（视频生成完成/第三方轮询）按节点找它真正所属的项目：生成期间
+// 主人或公司切了项目时，结果必须写回原项目，不能因「当前项目里没这个
+// 节点」被丢弃，也不能写进新项目。
+async function findProjectContainingNode(ctx: Ctx, nodeId: string) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.projects).orderBy(asc(schema.projects.id));
+  const active = rows.find((r) => r.active === 1);
+  if (active && parseCanvas(active.canvasJson).nodes.some((n) => n.id === nodeId)) return active;
+  for (const row of rows) {
+    if (row.id === active?.id) continue;
+    if (parseCanvas(row.canvasJson).nodes.some((n) => n.id === nodeId)) return row;
+  }
+  return null;
+}
+
+async function writeCanvas(
+  ctx: Ctx, projectId: number, canvas: CanvasData, name?: string, expectedVersion?: number,
+): Promise<number | null> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.projects).where(eq(schema.projects.id, projectId)).limit(1);
   const current = rows[0];
-  const nextVersion = (current?.version ?? 1) + 1;
-  await db
+  if (!current) return null;
+  if (expectedVersion !== undefined && current.version !== expectedVersion) return null;
+  const nextVersion = current.version + 1;
+  // 条件更新（CAS）：版本已被并发写入推进时本次不落盘，调用方重读重试，
+  // 避免两个长任务/轮询/自动保存互相覆盖整张画布（节点/成片凭空消失）。
+  const updated = await db
     .update(schema.projects)
     .set({
       canvasJson: JSON.stringify(canvas),
@@ -580,21 +696,36 @@ async function writeCanvas(ctx: Ctx, projectId: number, canvas: CanvasData, name
       updatedAt: new Date(),
       ...(name !== undefined ? { name } : {}),
     })
-    .where(eq(schema.projects.id, projectId));
+    .where(and(eq(schema.projects.id, projectId), eq(schema.projects.version, current.version)))
+    .returning({ id: schema.projects.id });
+  if (!updated.length) return null;
   ctx.invalidateQueries();
   return nextVersion;
 }
 
-async function mutateCanvas(ctx: Ctx, fn: (canvas: CanvasData) => void) {
-  const project = await loadProject(ctx);
-  const canvas = parseCanvas(project.canvasJson);
-  fn(canvas);
-  return writeCanvas(ctx, project.id, canvas);
+async function mutateCanvas(ctx: Ctx, fn: (canvas: CanvasData) => void, projectId?: number) {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const project = projectId !== undefined
+      ? await loadProjectById(ctx, projectId)
+      : await loadProject(ctx);
+    if (!project) throw new Error("项目不存在，画布更新已取消");
+    const canvas = parseCanvas(project.canvasJson);
+    fn(canvas);
+    const version = await writeCanvas(ctx, project.id, canvas, undefined, project.version);
+    if (version !== null) return version;
+    // 并发冲突：重读最新画布后重放本次修改（fn 只改内存对象，可安全重放）
+    await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
+  }
+  throw new Error("画布并发更新冲突，请重试");
 }
 
+// 账本口径（2026-12-17 主人定）：只自动记录 Muse 消耗。第三方 API
+// 生成不再自动记账（用户可在用量面板手动加入，可加可不加）；历史
+// api-* 自动记录保留不删、source=api-auto，与 Muse 分开且不进合计。
 async function logUsage(ctx: Ctx, kind: string, label: string, cost: number) {
+  if (kind.startsWith("api-")) return; // 防御：API 永不自动入账
   const db = ctx.db<typeof schema>();
-  await db.insert(schema.usageLog).values({ kind, label, cost });
+  await db.insert(schema.usageLog).values({ kind, label, cost, source: "muse" });
 }
 
 /* ================= 生成进度 / 版本历史 / 失败降级重试 =================
@@ -672,6 +803,11 @@ function markNodeDone(node: CanvasNode, source: string): void {
 
 function markNodeError(node: CanvasNode, message: string): void {
   node.status = "error";
+  // 英文 AbortError 永不原样贴给用户：翻译成中文超时并带实际耗时
+  if (/operation was aborted|AbortError/i.test(message)) {
+    const elapsed = node.genStartedAt ? Math.max(1, Math.round((Date.now() - node.genStartedAt) / 1000)) : null;
+    message = `生成超时被中止${elapsed ? `（已等待 ${elapsed} 秒）` : ""}。没有改走其他渠道；若走的是第三方 API，上游可能已计费，请以服务商账单为准，可缩短提示词后重试`;
+  }
   node.error = message.slice(0, 500);
   node.errorAt = Date.now();
   node.genStage = "error";
@@ -738,7 +874,8 @@ const TURNAROUND_SHORT_LAYOUT = "One wide horizontal picture showing the same ch
 // 压缩过长提示词、补安全收尾。三视图类降级为更简短的四姿态描述：
 // 角色外观只留前 600 字 + 一句四姿态版式，触发词全部去掉——旧版保留
 // 旧模板原文、还前置带「参考」二字的说明，等于把误判原因原样再送一次。
-function degradePromptForRetry(prompt: string, modality: "image" | "video"): string {
+function degradePromptForRetry(prompt: string, modality: Modality): string {
+  if (modality === "text" || modality === "audio") return shortenPrompt(prompt, modality);
   const isTurnaround = modality === "image"
     && /(TURNAROUND LAYOUT|FOUR POSES IN ONE PICTURE|turnaround|character reference sheet|three[- ]view|三视图|四视图|设定图)/i.test(prompt);
   let text = prompt
@@ -1007,30 +1144,74 @@ function parseJsonLoose(text: string): Record<string, unknown> | null {
   }
 }
 
-// 文本分类走 API 时的纯文本完成（扩写/视觉分析/反推共用）：同步或轮询
-// 等结果，用量记第三方 ✦0。失败抛错由调用方如实呈现，不回退 Muse。
+// 文本分类走 API 时的纯文本完成（扩写/视觉分析/反推共用）：流式收字
+// （OpenAI 兼容）或轮询等结果。失败抛错由调用方如实呈现，不回退
+// Muse；API 生成不自动记账（账本只记 Muse，API 由用户手动加入）。
+// 同题防并行：同服务商+模型+提示词+参考图的并发调用共用同一次上游
+// 请求，不重复调用重复计费。超时自动缩短提示词重试 1 次（仍走同一
+// 服务商/模型），最终报错明示上游可能已计费。
+const inFlightTextCalls = new Map<string, Promise<string>>();
+function textCallKey(route: Extract<RouteResolution, { kind: "api" }>, prompt: string, refs?: string[]): string {
+  let hash = 0;
+  const material = `${route.provider.id}|${route.model}|${prompt}|${(refs ?? []).map((r) => r.length).join(",")}`;
+  for (let i = 0; i < material.length; i++) hash = (hash * 31 + material.charCodeAt(i)) | 0;
+  return `${route.provider.id}:${route.model}:${material.length}:${hash}`;
+}
+
+async function providerTextCompleteOnce(
+  route: Extract<RouteResolution, { kind: "api" }>,
+  prompt: string,
+  refImageDataUris?: string[],
+): Promise<string> {
+  const outcome = await submitGeneration(route.provider, "text", route.model, {
+    prompt, refImageDataUris,
+  });
+  let text = outcome.state === "done" ? (outcome.result.text ?? "") : "";
+  if (outcome.state === "pending") {
+    const deadline = Date.now() + 240_000;
+    while (Date.now() < deadline && !text) {
+      await new Promise((r) => setTimeout(r, 4000));
+      const polled = await pollGeneration(route.provider, "text", outcome);
+      if (polled.state === "done") text = polled.result.text ?? "";
+    }
+    if (!text) throw new ProviderError(`第三方文本任务（${route.label}）240 秒内未返回，请求已停止等待。没有改走 Muse；上游可能已计费，请以服务商账单为准`, undefined, { timeout: true });
+  }
+  if (!text.trim()) throw new Error(`第三方文本模型（${route.label}）返回了空文本`);
+  return text.trim();
+}
+
 async function providerTextComplete(
   ctx: Ctx,
   route: Extract<RouteResolution, { kind: "api" }>,
   prompt: string,
   opts: { refImageDataUris?: string[]; usageLabel: string },
 ): Promise<string> {
-  const outcome = await submitGeneration(route.provider, "text", route.model, {
-    prompt, refImageDataUris: opts.refImageDataUris,
-  });
-  let text = outcome.state === "done" ? (outcome.result.text ?? "") : "";
-  if (outcome.state === "pending") {
-    const deadline = Date.now() + 90_000;
-    while (Date.now() < deadline && !text) {
-      await new Promise((r) => setTimeout(r, 4000));
-      const polled = await pollGeneration(route.provider, "text", outcome);
-      if (polled.state === "done") text = polled.result.text ?? "";
+  void ctx;
+  void opts.usageLabel;
+  const key = textCallKey(route, prompt, opts.refImageDataUris);
+  const existing = inFlightTextCalls.get(key);
+  if (existing) return existing;
+  const run = (async (): Promise<string> => {
+    try {
+      return await providerTextCompleteOnce(route, prompt, opts.refImageDataUris);
+    } catch (e) {
+      const isTimeout = e instanceof ProviderError && e.timeout;
+      if (!isTimeout) throw e;
+      // 超时缩短重试 1 次：提示词压到四成并要求精简输出，同一服务商/模型
+      try {
+        return await providerTextCompleteOnce(route, shortenPrompt(prompt, "text"), opts.refImageDataUris);
+      } catch (e2) {
+        const msg = e2 instanceof Error ? e2.message : "第三方文本生成失败";
+        throw new Error(`首次调用超时，已自动缩短提示词重试 1 次（仍走 ${route.label}，没有改走 Muse）后仍失败：${msg}。两次请求上游都可能已计费，请以服务商账单为准`);
+      }
     }
-    if (!text) throw new Error(`第三方文本任务（${route.label}）90 秒内未返回，请稍后重试`);
+  })();
+  inFlightTextCalls.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlightTextCalls.get(key) === run) inFlightTextCalls.delete(key);
   }
-  if (!text.trim()) throw new Error(`第三方文本模型（${route.label}）返回了空文本`);
-  await logUsage(ctx, "api-text", `第三方文本生成 · ${route.label}：${opts.usageLabel}`, 0);
-  return text.trim();
 }
 
 /* ================= 额度防护 =================
@@ -1046,6 +1227,7 @@ async function providerTextComplete(
    额度，不受闸门限制。 */
 export type QuotaGuardSummary = {
   autoResumeEnabled: boolean;
+  autoResumeExplicit: boolean;
   frozen: boolean;
   needsConfirm: boolean;
   pendingSegments: number;
@@ -1090,13 +1272,14 @@ function quotaGuardSummary(
   const needsConfirm = Boolean(
     next && progress && progress.status !== "complete"
     && !segs.some((n) => n.status === "generating")
-    && (frozen || (!autoResumeEnabled && !(progress.authorizedSegmentIds ?? []).includes(next.id))),
+    && (frozen || !(progress.authorizedSegmentIds ?? []).includes(next.id)),
   );
   const gate = progress && pending.length ? sequenceGate(canvas) : null;
   const pendingSequenceImages = gate && !gate.ok ? gate.pendingImages : 0;
   const estimatedSequenceImageCost = pendingSequenceImages * imageRoute.costPerImage;
   return {
     autoResumeEnabled,
+    autoResumeExplicit: canvas.quotaGuard.autoResumeExplicit,
     frozen,
     needsConfirm,
     pendingSegments: pending.length,
@@ -1119,11 +1302,17 @@ function quotaGuardSummary(
   };
 }
 
-// 自动发起闸门：开启自动续跑（且未冻结），或该段已在明确授权名单里。
+// 批次接力闸门：该段必须在已确认/已代批批次授权名单里（且未冻结）。
+// 自动续跑默认开启只是「打开画布时自动接力已授权批次」的偏好，
+// 本身不构成新批次授权——未授权段永远停住报批，防无限续跑。
 function canAutoLaunchSegment(canvas: CanvasData, segmentId: string): boolean {
   if (canvas.quotaGuard.frozen) return false;
-  if (canvas.quotaGuard.autoResumeEnabled) return true;
   return (canvas.longVideoProject?.authorizedSegmentIds ?? []).includes(segmentId);
+}
+
+// 打开/刷新画布时的自动续跑闸门：自动续跑开启 + 下一段在已授权批次内。
+function canAutoResumeOnOpen(canvas: CanvasData, segmentId: string): boolean {
+  return canvas.quotaGuard.autoResumeEnabled && canAutoLaunchSegment(canvas, segmentId);
 }
 
 // 导入/新建带画布 JSON 时的生成态消毒：不信任外部 JSON 里的生成状态
@@ -1154,7 +1343,9 @@ function sanitizeImportedCanvas(canvas: CanvasData, imported: boolean): { canvas
       ...canvas,
       nodes,
       presets: canvas.presets.map((preset) => ({ ...preset, nodes: preset.nodes.map(cleanNode) })),
-      quotaGuard: { autoResumeEnabled: false, frozen },
+      // 新建/导入项目自动续跑默认开启；导入冻结只挡未确认批次，
+      // 主人确认批次后即按默认开启自动接力，不再逐次点击。
+      quotaGuard: { autoResumeEnabled: true, autoResumeExplicit: false, autoResumeUpdatedAt: 0, frozen },
       longVideoProject: progress
         ? {
             ...progress,
@@ -1247,9 +1438,12 @@ function turnaroundCharacter(title: string): string | null {
 
 const SEGMENT_CN: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
 function segmentNumberOf(title: string): number | null {
-  const m = title.match(/第\s*(\d+|[一二两三四五六七八九十])\s*(?:段|幕|集)/);
+  // 同时认「第1段」与「段1视频」：规划模型两种标题都常用。只认前者时，
+  // 「段1/段2/段3」整批分段登记为 0 段，任务链/看门狗/续跑全都看不见，
+  // 节点却被预标 generating 排队，用户只能看到黑框和无限等待。
+  const m = title.match(/(?:第\s*(\d+|[一二两三四五六七八九十])\s*(?:段|幕|集)|段\s*(\d+|[一二两三四五六七八九十]))/);
   if (!m) return null;
-  const raw = m[1] ?? "";
+  const raw = m[1] ?? m[2] ?? "";
   return /^\d+$/.test(raw) ? Number(raw) : (SEGMENT_CN[raw] ?? null);
 }
 
@@ -1425,7 +1619,7 @@ function buildCanvasContextText(canvas: CanvasData): string {
    （规划链 add_image、确定性直达链、Skill、资产补齐链、节点面板重生成）
    都经 enforceTurnaroundTemplate 确定性注入，不能只在回执里声称四联。 */
 // 版式段必须是纯文生图画面描述：旧版含 "character reference sheet" /
-// "TURNAROUND LAYOUT"，图片中转站（实测）据此把请求误判为
+// "TURNAROUND LAYOUT"，图片中转站（某图片模型 实证）据此把请求误判为
 // 图生图/编辑、回 HTTP 400 要求上传图片，普通首帧图同通道却能成功。
 // 新版只描述画面本身（同一角色四种姿态并排），不出现 reference /
 // turnaround / sheet / 设定图等触发词。
@@ -1596,6 +1790,111 @@ function filterAssetsForProject(canvas: CanvasData, assets: CanvasNode[]): Canva
   return inComp.length ? inComp : assets;
 }
 
+/* 长视频登记自愈（2026-12-17）：存量进度可能只有资产/首帧、segmentNodeIds
+   为空（标题「段1视频」旧版不识别），分段节点又被预标 generating/queued
+   且没有 genAttempt——真实任务从未派发。打开画布/续跑/Agent 继续前先
+   按连线把本片分段补登记，并把无尝试号、无第三方待办任务的假排队落回
+   待生成。额度纪律不变：未授权且未开自动续跑时只停 awaiting_confirm，
+   不因打开页面自动烧额度；已授权/自动续跑才交给任务链立即接力。 */
+async function repairLongVideoRegistration(ctx: Ctx): Promise<boolean> {
+  const project = await loadProject(ctx);
+  const canvas = parseCanvas(project.canvasJson);
+  const progress = canvas.longVideoProject;
+  if (!progress) return false;
+  const cls = classifyCanvas(canvas);
+  const adj = new Map<string, Set<string>>();
+  for (const e of canvas.edges) {
+    if (!adj.has(e.from)) adj.set(e.from, new Set());
+    if (!adj.has(e.to)) adj.set(e.to, new Set());
+    adj.get(e.from)?.add(e.to);
+    adj.get(e.to)?.add(e.from);
+  }
+  const componentFrom = (seeds: string[]) => {
+    const comp = new Set<string>(seeds.filter((id) => canvas.nodes.some((n) => n.id === id)));
+    const queue = [...comp];
+    while (queue.length) {
+      const cur = queue.pop() as string;
+      for (const nb of adj.get(cur) ?? []) {
+        if (!comp.has(nb)) { comp.add(nb); queue.push(nb); }
+      }
+    }
+    return comp;
+  };
+  const anchorComp = componentFrom([
+    ...(progress.assetNodeIds ?? []),
+    ...(progress.firstFrameNodeIds ?? []),
+    ...(progress.segmentNodeIds ?? []),
+  ]);
+  const connectedSegments = cls.segments.filter((n) => anchorComp.has(n.id));
+  const scopedSegments = connectedSegments.length >= 2
+    ? connectedSegments
+    : filterSegmentsForProject(canvas, cls.segments);
+  if (scopedSegments.length < 2) return false;
+  const existingIds = (progress.segmentNodeIds ?? []).filter((id) => scopedSegments.some((n) => n.id === id));
+  const needsRegistration = existingIds.length !== scopedSegments.length;
+  const db = ctx.db<typeof schema>();
+  const pendingJobNodeIds = new Set(
+    (await db.select().from(schema.apiJobs))
+      .filter((j) => j.status === "pending")
+      .map((j) => j.nodeId),
+  );
+  const fakeQueued = scopedSegments.filter((n) =>
+    n.status === "generating" && !n.blobKey && !n.genAttempt
+    && (n.genStage === "queued" || !n.genStage)
+    && !pendingJobNodeIds.has(n.id));
+  if (!needsRegistration && !fakeQueued.length) return false;
+
+  const scopedComp = componentFrom(scopedSegments.map((n) => n.id));
+  const scopedAssets = cls.assets.filter((n) => scopedComp.has(n.id));
+  const firstFrames = canvas.nodes.filter((n) => isFirstFrameNode(n) && scopedComp.has(n.id));
+  const pending = scopedSegments.filter((n) => !n.blobKey);
+  const nextPending = pending[0];
+  const authorizedNext = Boolean(nextPending && canAutoLaunchSegment(canvas, nextPending.id));
+  const canAuto = Boolean(nextPending && canAutoResumeOnOpen(canvas, nextPending.id));
+  const fakeTitles = fakeQueued.map((n) => `《${n.title}》`).join("、");
+  await mutateCanvas(ctx, (c) => {
+    if (!c.longVideoProject) return;
+    for (const fake of fakeQueued) {
+      const node = c.nodes.find((n) => n.id === fake.id);
+      if (node && node.status === "generating" && !node.blobKey && !node.genAttempt) {
+        node.status = "idle";
+        node.genStage = "queued";
+        node.genStageAt = Date.now();
+        node.genStartedAt = undefined;
+        node.error = undefined;
+        node.errorAt = undefined;
+      }
+    }
+    c.longVideoProject.segmentNodeIds = scopedSegments.map((n) => n.id);
+    c.longVideoProject.assetNodeIds = [...new Set([
+      ...(c.longVideoProject.assetNodeIds ?? []),
+      ...scopedAssets.map((n) => n.id),
+    ])];
+    c.longVideoProject.firstFrameNodeIds = [...new Set([
+      ...(c.longVideoProject.firstFrameNodeIds ?? []),
+      ...firstFrames.map((n) => n.id),
+    ])];
+    c.longVideoProject.batchSegmentIds = (c.longVideoProject.batchSegmentIds ?? [])
+      .filter((id) => scopedSegments.some((n) => n.id === id));
+    c.longVideoProject.clipCount = Math.max(c.longVideoProject.clipCount || 0, scopedSegments.length);
+    c.longVideoProject.totalSeconds = c.longVideoProject.totalSeconds || scopedSegments.reduce((sum, n) => sum + (n.duration?? DEFAULT_VIDEO_SECONDS), 0);
+    if (pending.length && c.longVideoProject.status !== "complete") {
+      c.longVideoProject.status = authorizedNext ? "generating" : "awaiting_confirm";
+      c.longVideoProject.phase = "segments";
+      c.longVideoProject.note = `已修复分段登记：识别到 ${scopedSegments.length} 段${fakeQueued.length ? `；${fakeTitles}之前只是假排队、真实任务从未派发，已落回待生成` : ""}。${canAuto ? "本批已授权且自动续跑开启，任务链将从下一段自动接力。" : authorizedNext ? "本批已授权，但自动续跑已关闭，确认续跑后从下一段接力。" : "自动续跑默认开启，但本批尚未确认/代批；确认预计消耗后从下一段开始逐段生成，不重做已有图片。"}`.slice(0, 480);
+    }
+    // 已授权/自动续跑时让静默窗立即通过；待确认时正常记更新时间。
+    c.longVideoProject.updatedAt = canAuto ? Date.now() - 61_000 : Date.now();
+  });
+  await db.insert(schema.chatMessages).values({
+    role: "assistant",
+    content: `画布显示已修复：长视频《${progress.title}》之前漏登记了分段（进度里是 0 段），所以视频一直等不到；现在已识别并登记 ${scopedSegments.length} 段${fakeQueued.length ? `，${fakeTitles}的假排队已清除（真实任务此前从未派发，不是你的网络问题）` : ""}。已有图片都保留着；${canAuto ? "任务链会从下一段自动接力。" : "在画布顶部长视频横幅确认预计消耗后，就会从下一段开始逐段生成并自动合成。"}`,
+    sessionId: progress.sessionId,
+  });
+  ctx.invalidateQueries();
+  return true;
+}
+
 /* ================= 长视频严格串行顺序门 + 两种模式 =================
 背景（2026-12-16 用户实报）：三视图还没生成出来（甚至失败标红），
 后面的首帧图和视频段已经抢跑生成，人物一致性无从锁定。旧链路里
@@ -1628,10 +1927,6 @@ return mode === "continuous"? "连贯模式（一镜到底式·末帧接力）":
 
 function isFirstFrameNode(node: CanvasNode): boolean {
 return node.type === "image" && /首帧/.test(node.title);
-}
-
-function isTailFrameNode(node: CanvasNode): boolean {
-return node.type === "image" && /(末帧|尾帧)/.test(node.title);
 }
 
 function sequenceSegments(canvas: CanvasData): CanvasNode[] {
@@ -1953,7 +2248,7 @@ const node: CanvasNode = {
 id: uid("n"), type: "image", x: cursorX, y: 80, w: 380,
 title: `${ch.name}三视图`.slice(0, 120),
 prompt: `${ch.name}${ch.species? `, ${ch.species}`: ""}. ${ch.description || "Character appearance exactly as described in the story."}`.slice(0, 2000),
-status: "idle", ratio: "landscape", camera: "无", duration: 10,
+status: "idle", ratio: "landscape", camera: "无", duration: DEFAULT_VIDEO_SECONDS,
 genInfo: "顺序门补建：全部角色三视图先行，成功后才生成首帧图与视频",
 };
 cursorX += 460;
@@ -1974,8 +2269,8 @@ const segNo = segmentNumberOf(seg.title)?? (segs.indexOf(seg) + 1);
 ff = {
 id: uid("n"), type: "image", x: cursorX, y: 420, w: 380,
 title: `第${segNo}段首帧图`,
-prompt: `Cinematic opening still frame of this scene, frozen at the first moment before any motion: ${(seg.prompt?? "").slice(0, 900)}${lock? `\n${lock}`: ""}\nSame characters, outfits, scene, lighting and camera angle as the video segment that follows. No text, no watermark.`.slice(0, 3000),
-status: "idle", ratio: seg.ratio?? "landscape", camera: "无", duration: 10,
+prompt: `Cinematic opening still frame of this scene, frozen at the very first moment before any motion. The segment prompt below describes a full clip with a beat timeline; depict ONLY its opening beat (the first seconds: subject, pose, scene, lighting, camera angle at the start), ignore all later beats and actions: ${(seg.prompt?? "").slice(0, 900)}${lock? `\n${lock}`: ""}\nSame characters, outfits, scene, lighting and camera angle as the video segment that follows. No text, no watermark.`.slice(0, 3000),
+status: "idle", ratio: seg.ratio?? "landscape", camera: "无", duration: DEFAULT_VIDEO_SECONDS,
 genInfo: mode === "continuous"
 ? "顺序门补建：连贯模式只预生成第 1 段首帧，后续段用真实末帧接力"
 : "顺序门补建：分镜模式每段独立首帧图，三视图成功后才生成",
@@ -2135,7 +2430,7 @@ id: uid("n"), type: "image",
 x: Math.round((nextNode?.x?? 80) - 460), y: Math.round((nextNode?.y?? 80) + 320), w: 320,
 title: `第${segNo}段末帧（连贯接力）`,
 prompt: "",
-status: "idle", ratio: prev.ratio?? "landscape", camera: "无", duration: 10,
+status: "idle", ratio: prev.ratio?? "landscape", camera: "无", duration: DEFAULT_VIDEO_SECONDS,
 blobKey: key, url, contentType: "image/jpeg",
 genInfo: `连贯模式真实末帧：从《${prev.title}》结尾约 ${frame.atSec} 秒抽取，作下一段首帧/强参考（持久资产，已校验可读）`,
 };
@@ -2192,7 +2487,7 @@ await startLongVideoBatch(ctx, progress.sessionId, "auto-resume").catch(() => un
 }
 
 // 发起一段长视频分段的生成：连入的上游图片按连线顺序作参考图真实传入。
-// 时序守卫（2026-12-16《示例长视频》实证）：图片逐张生成期间，打开/轮询
+// 时序守卫（2026-12-16《她的一天》实证）：图片逐张生成期间，打开/轮询
 // 画布的自愈链曾抢先发起第 1 段——当时参考图节点已有 blobKey，但服务端
 // 原图对象还没同步到 privileged 通道可读的位置，两张图全部读不到，旧
 // 逻辑一次失败就把整条长视频标 blocked 永久停住。现在：
@@ -2209,7 +2504,9 @@ async function launchSegmentGeneration(ctx: Ctx, segmentId: string): Promise<Lau
   const node = canvas.nodes.find((n) => n.id === segmentId);
   if (!node) return { ok: false, error: "分段节点不存在" };
   if (node.blobKey) return { ok: true };
-  if (node.status === "generating") return { ok: true };
+  // generating+queued 且无尝试号是预标假排队（任务从未派发），不能当真任务
+  // 直接返回成功；继续走下方顺序门与真实发起，launchVideoRouted 会认领。
+  if (node.status === "generating" && (node.genAttempt || node.genStage !== "queued")) return { ok: true };
   if (!node.prompt?.trim()) return { ok: false, error: `分段《${node.title}》还没有提示词，无法生成` };
   // 顺序门硬拦截：三视图/首帧（连贯模式含上一段末帧）未全部就绪，
   // 这一段绝不发起——哪怕调用方绕过 ensure 直接走到这里。
@@ -2296,7 +2593,7 @@ async function launchSegmentGeneration(ctx: Ctx, segmentId: string): Promise<Lau
   const extraRefs = readyRefs.filter((r) => r.role !== "first");
   const launched = await launchVideoRouted(ctx, {
     nodeId: segmentId, prompt: effectivePrompt, promptDisplay: node.prompt,
-    camera: node.camera || "无", duration: node.duration || 10,
+    camera: node.camera || "无", duration: Math.min(SINGLE_CLIP_MAX_SECONDS, node.duration || DEFAULT_VIDEO_SECONDS),
     orientation: node.ratio ?? "landscape",
     refFirst: firstRef ? { nodeId: firstRef.node.id, title: firstRef.node.title, dataBase64: "" } : undefined,
     refImages: extraRefs.map(({ node: n }) => ({ nodeId: n.id, title: n.title, dataBase64: "" })),
@@ -2345,7 +2642,7 @@ async function mergeLongVideoIfReady(ctx: Ctx): Promise<void> {
       c.longVideoProject.mergedNodeId = existingMerged.id;
       c.longVideoProject.status = isFinal ? "complete" : "waiting_next_batch";
       c.longVideoProject.updatedAt = Date.now();
-    });
+    }, project.id);
     return;
   }
   if (mergeNodes.some((n) => !n.blobKey)) return;
@@ -2358,9 +2655,18 @@ async function mergeLongVideoIfReady(ctx: Ctx): Promise<void> {
       && JSON.stringify(n.clips ?? []) === JSON.stringify(mergeNodes.map((x) => x.id));
     const inFlight = c.nodes.find((n) => sameClips(n) && n.status === "generating");
     if (inFlight) {
-      // 已有一次合成在途（回调与 getState 自愈可能并发走到这里）：不重复发起
+      // 合成在途且心跳新鲜：不重复发起。但合成 action 超时/进程被杀时
+      // 节点会永远停在 generating——超过 8 分钟无进展（或无时间戳）判定
+      // 上次合成已丢失，认领同一节点重新合成，不让整片永久假生成中。
+      const startedAt = inFlight.genStartedAt ?? inFlight.genStageAt ?? 0;
+      if (startedAt && Date.now() - startedAt < 8 * 60 * 1000) {
+        mergedNodeId = inFlight.id;
+        alreadyMerging = true;
+        return;
+      }
       mergedNodeId = inFlight.id;
-      alreadyMerging = true;
+      markNodeGenerating(inFlight, "merge");
+      inFlight.genInfo = `${inFlight.genInfo ?? "长视频自动合成"}；上次合成超时未回报，已自动重新合成（片段未重做）`.slice(0, 600);
       return;
     }
     const failedBefore = c.nodes.find((n) => sameClips(n) && n.status === "error");
@@ -2382,16 +2688,16 @@ async function mergeLongVideoIfReady(ctx: Ctx): Promise<void> {
       prompt: "",
       status: "generating",
       ratio: "landscape",
-      camera: "无",
-      duration: 10,
-      clips: mergeNodes.map((n) => n.id),
+       camera: "无",
+duration: mergeNodes.reduce((sum, n) => sum + (n.duration?? DEFAULT_VIDEO_SECONDS), 0),
+clips: mergeNodes.map((n) => n.id),
       genStage: "merge",
       genStageAt: Date.now(),
       genStartedAt: Date.now(),
       genInfo: `长视频自动合成：由 ${mergeNodes.length} 段按顺序拼接：${mergeNodes.map((n) => `《${n.title}》`).join(" → ")}`.slice(0, 600),
     });
     for (const seg of mergeNodes) c.edges.push({ id: uid("e"), from: seg.id, to: mergedNodeId });
-  });
+  }, project.id);
   if (alreadyMerging) return;
   const db = ctx.db<typeof schema>();
   try {
@@ -2446,8 +2752,8 @@ async function mergeLongVideoIfReady(ctx: Ctx): Promise<void> {
           : `第 ${c.longVideoProject.batchIndex} 批已合成，等下一批`;
         c.longVideoProject.updatedAt = Date.now();
       }
-    });
-    await attachVideoPoster(ctx, mergedNodeId);
+    }, project.id);
+    await attachVideoPoster(ctx, mergedNodeId, project.id);
     await logUsage(ctx, "merge", `长视频自动合成：${mergeNodes.length} 段，总时长约 ${merged.durationSec} 秒`, 0);
     await db.insert(schema.chatMessages).values({
       role: "assistant",
@@ -2468,7 +2774,7 @@ async function mergeLongVideoIfReady(ctx: Ctx): Promise<void> {
         c.longVideoProject.note = `自动合成失败：${message}`.slice(0, 300);
         c.longVideoProject.updatedAt = Date.now();
       }
-    });
+    }, project.id);
     await db.insert(schema.chatMessages).values({
       role: "assistant",
       content: `长视频《${progress.title}》本批片段都已生成，但自动合成这一步失败了：${message.slice(0, 200)}。片段都还在画布上没有丢，你说「继续」我会先重试合成，不会重新生成片段。`,
@@ -2482,6 +2788,7 @@ async function mergeLongVideoIfReady(ctx: Ctx): Promise<void> {
 // 一段长视频生成完成后的接力：同批还有待生成段 → 直接发起下一段（同一批
 // 授权内逐段顺序生成，不需要用户再发消息）；本批齐了 → 自动合成。
 async function advanceLongVideoAfterSegment(ctx: Ctx, completedNodeId: string): Promise<void> {
+  await repairLongVideoRegistration(ctx).catch(() => false);
   const project = await loadProject(ctx);
   const canvas = parseCanvas(project.canvasJson);
   const progress = canvas.longVideoProject;
@@ -2604,15 +2911,51 @@ async function advanceLongVideoAfterSegment(ctx: Ctx, completedNodeId: string): 
   await mergeLongVideoIfReady(ctx);
 }
 
+// 明确发起（主人消息/公司托管代批转接）但顺序门还在等三视图/首帧图时，
+// 先登记本批授权（最多 6 段）再等图片：图片异步完成后 continueLongVideoSequence
+// 凭授权自动接力视频段，不再卡在「等待确认」要主人逐次点击。
+async function authorizeLongVideoBatch(
+  ctx: Ctx,
+  sessionId: string,
+  source: "agent-message" | "resume-action",
+  note: string,
+): Promise<number> {
+  await repairLongVideoRegistration(ctx).catch(() => false);
+  const canvas = parseCanvas((await loadProject(ctx)).canvasJson);
+  const progress = canvas.longVideoProject;
+  if (!progress) return 0;
+  const byId = new Map(canvas.nodes.map((n) => [n.id, n]));
+  const segments = filterSegmentsForProject(
+    canvas,
+    progress.segmentNodeIds.map((id) => byId.get(id)).filter((n): n is CanvasNode => Boolean(n)),
+  );
+  const batch = segments.filter((n) => !n.blobKey).slice(0, 6);
+  if (!batch.length) return 0;
+  await mutateCanvas(ctx, (c) => {
+    if (!c.longVideoProject) return;
+    c.longVideoProject.sessionId = sessionId;
+    c.longVideoProject.batchSegmentIds = batch.map((n) => n.id);
+    c.longVideoProject.authorizedSegmentIds = batch.map((n) => n.id);
+    c.longVideoProject.authorizedAt = Date.now();
+    c.longVideoProject.authorizationSource = source;
+    c.longVideoProject.status = "generating";
+    c.longVideoProject.note = note.slice(0, 480);
+    c.longVideoProject.updatedAt = Date.now();
+    c.quotaGuard.frozen = false;
+  });
+  return batch.length;
+}
+
 // 开始/续推一批长视频：取进度里尚未完成的段（最多 6 条=一批），发起第一段，
 // 其余由 completeVideoNode 回调接力。返回本轮动作摘要供回执使用。
 async function startLongVideoBatch(
   ctx: Ctx,
   sessionId: string,
-  // 授权来源：只有明确发起路径才调用本函数登记授权（Agent 消息/
-  // 确认续跑/开启自动续跑后的自愈）；登记后同批接力与自愈重试才放行。
+  // 授权来源：只有明确发起路径才登记新授权（Agent 消息/确认续跑/
+  // 公司托管代批转接）；auto-resume 只续跑已授权批次，绝不新开批次。
   source: "agent-message" | "resume-action" | "auto-resume" = "agent-message",
 ): Promise<{ started: string[]; generating: string[]; remaining: number; allDone: boolean; blocked?: string; deferred?: string; batchCount: number; estimatedCost: number; routeLabel: string; routeIsApi: boolean }> {
+  await repairLongVideoRegistration(ctx).catch(() => false);
   const project = await loadProject(ctx);
   const canvas = parseCanvas(project.canvasJson);
   const progress = canvas.longVideoProject;
@@ -2634,26 +2977,35 @@ async function startLongVideoBatch(
   }
   const generating = segments.filter((n) => n.status === "generating");
   if (generating.length) {
-    // 已有段在生成时明确续推：把当前批次登记为已授权，后续接力才放行
-    // （旧批次/导入批次没有授权名单时，靠这次明确动作补登记）。
     const pendingNow = segments.filter((n) => !n.blobKey).slice(0, 6);
-    await mutateCanvas(ctx, (c) => {
-      if (!c.longVideoProject) return;
-      c.longVideoProject.authorizedSegmentIds = pendingNow.map((n) => n.id);
-      c.longVideoProject.authorizedAt = Date.now();
-      c.longVideoProject.authorizationSource = source;
-      if (c.longVideoProject.status === "awaiting_confirm") c.longVideoProject.status = "generating";
-      c.quotaGuard.frozen = false;
-      c.longVideoProject.updatedAt = Date.now();
-    });
-    return { started: [], generating: generating.map((n) => n.title), remaining: segments.filter((n) => !n.blobKey).length, allDone: false, batchCount: pendingNow.length, estimatedCost: est(pendingNow.length), routeLabel: vRoute.label, routeIsApi: vRoute.isApi };
+    if (source !== "auto-resume") {
+      // 已有段在生成时明确续推：把当前批次登记为已授权，后续接力才放行
+      // （旧批次/导入批次没有授权名单时，靠这次明确动作补登记）。
+      await mutateCanvas(ctx, (c) => {
+        if (!c.longVideoProject) return;
+        c.longVideoProject.authorizedSegmentIds = pendingNow.map((n) => n.id);
+        c.longVideoProject.authorizedAt = Date.now();
+        c.longVideoProject.authorizationSource = source;
+        if (c.longVideoProject.status === "awaiting_confirm") c.longVideoProject.status = "generating";
+        c.quotaGuard.frozen = false;
+        c.longVideoProject.updatedAt = Date.now();
+      });
+    }
+    const authorizedNow = pendingNow.filter((n) => canAutoLaunchSegment(canvas, n.id));
+    return { started: [], generating: generating.map((n) => n.title), remaining: segments.filter((n) => !n.blobKey).length, allDone: false, batchCount: source === "auto-resume" ? authorizedNow.length : pendingNow.length, estimatedCost: est(source === "auto-resume" ? authorizedNow.length : pendingNow.length), routeLabel: vRoute.label, routeIsApi: vRoute.isApi };
   }
   const pending = segments.filter((n) => !n.blobKey);
   if (!pending.length) {
     await mergeLongVideoIfReady(ctx);
     return { started: [], generating: [], remaining: 0, allDone: true, batchCount: 0, estimatedCost: 0, routeLabel: vRoute.label, routeIsApi: vRoute.isApi };
   }
-  const batch = pending.slice(0, 6);
+  // 自动续跑只取已授权批次内的待生成段；未授权段停住报批，不新开批次。
+  const batch = source === "auto-resume"
+    ? pending.filter((n) => canAutoLaunchSegment(canvas, n.id)).slice(0, 6)
+    : pending.slice(0, 6);
+  if (!batch.length) {
+    return { started: [], generating: [], remaining: pending.length, allDone: false, batchCount: 0, estimatedCost: 0, routeLabel: vRoute.label, routeIsApi: vRoute.isApi };
+  }
   const batchIndex = progress.status === "waiting_next_batch" || progress.batchSegmentIds.some((id) => byId.get(id)?.blobKey)
     ? progress.batchIndex + (progress.batchSegmentIds.length && progress.batchSegmentIds.every((id) => byId.get(id)?.blobKey) ? 1 : 0)
     : progress.batchIndex;
@@ -2663,11 +3015,13 @@ async function startLongVideoBatch(
     c.longVideoProject.batchSegmentIds = batch.map((n) => n.id);
     c.longVideoProject.batchIndex = Math.max(1, batchIndex);
     c.longVideoProject.status = "generating";
-    c.longVideoProject.authorizedSegmentIds = batch.map((n) => n.id);
-    c.longVideoProject.authorizedAt = Date.now();
-    c.longVideoProject.authorizationSource = source;
-    c.quotaGuard.frozen = false;
-    c.longVideoProject.note = `本批 ${batch.length} 段已授权生成中（视频渠道 ${vRoute.label}，预计 Muse 消耗 ✦${est(batch.length)}，任务链逐段接力）`;
+    if (source !== "auto-resume") {
+      c.longVideoProject.authorizedSegmentIds = batch.map((n) => n.id);
+      c.longVideoProject.authorizedAt = Date.now();
+      c.longVideoProject.authorizationSource = source;
+      c.quotaGuard.frozen = false;
+    }
+    c.longVideoProject.note = `本批 ${batch.length} 段已授权生成中（视频渠道 ${vRoute.label}，预计 Muse 消耗 ✦${est(batch.length)}，自动续跑${c.quotaGuard.autoResumeEnabled ? "开启" : "关闭"}，任务链逐段接力）`;
     c.longVideoProject.updatedAt = Date.now();
   });
   const first = batch[0];
@@ -2746,10 +3100,12 @@ async function startLongVideoBatch(
 const STALE_SEGMENT_MS = 20 * 60 * 1000;
 const CHAIN_RESUME_QUIET_MS = 60 * 1000;
 async function resumeLongVideoChain(ctx: Ctx): Promise<boolean> {
+  const repaired = await repairLongVideoRegistration(ctx).catch(() => false);
   const project = await loadProject(ctx);
   const canvas = parseCanvas(project.canvasJson);
   const progress = canvas.longVideoProject;
-  if (!progress || !progress.segmentNodeIds.length) return false;
+  if (!progress || !progress.segmentNodeIds.length) return repaired;
+  if (repaired && progress.status === "awaiting_confirm") return true;
   if (progress.status === "complete" || progress.status === "waiting_next_batch") {
     // 已完成项目的一次性清扫：与成片同名同片单的历史失败合成节点若还
     // 躺在画布上，会让用户误以为合成没成功——清掉（失败历史在聊天里）。
@@ -2771,13 +3127,13 @@ async function resumeLongVideoChain(ctx: Ctx): Promise<boolean> {
         }
       }
     }
-    return false;
+    return repaired;
   }
   const byId = new Map(canvas.nodes.map((n) => [n.id, n]));
   const segs = progress.segmentNodeIds
     .map((id) => byId.get(id))
     .filter((n): n is CanvasNode => Boolean(n));
-  if (!segs.length) return false;
+  if (!segs.length) return repaired;
   const db = ctx.db<typeof schema>();
   // ① 看门狗：generating 超时无回调的那一段
   const stale = segs.find(
@@ -2802,9 +3158,9 @@ async function resumeLongVideoChain(ctx: Ctx): Promise<boolean> {
     ctx.invalidateQueries();
     return true;
   }
-  if (segs.some((n) => n.status === "generating")) return false; // 链还活着
+  if (segs.some((n) => n.status === "generating")) return repaired; // 链还活着
   // 上游参考图还在逐张生成（Agent 链正在干活）：自愈绝不能抢跑发起
-  // 视频段——《示例长视频》正是图片未全部落盘时自愈抢先发起、参考图
+  // 视频段——《她的一天》正是图片未全部落盘时自愈抢先发起、参考图
   // 读不到又被标 blocked 停死的。等图片全部落盘后，Agent 链自己会
   // 发起批次；真停滞了下一轮自愈再接力。
   const pendingSegIds = new Set(segs.filter((n) => !n.blobKey).map((n) => n.id));
@@ -2825,7 +3181,7 @@ async function resumeLongVideoChain(ctx: Ctx): Promise<boolean> {
     const reasons = await Promise.all(
       upstreamGeneratingNodes.map((n) => sequenceImageZombieReason(ctx, n)),
     );
-    if (reasons.some((r) => !r)) return false;
+    if (reasons.some((r) => !r)) return repaired;
     upstreamZombie = true;
   }
   // blocked 分两类：参考图读取/发起延后类（旧版一次读不到就标 blocked
@@ -2837,7 +3193,7 @@ async function resumeLongVideoChain(ctx: Ctx): Promise<boolean> {
     && /参考图|无法从服务端读取|等待参考图|发起未成功|没能发起/.test(progress.note ?? "");
   // 僵死上游图例外：进度即便标了 blocked，只要本批已授权（下方闸门
   // 复核），顺序门认领重新发起僵死图不算自动重烧失败图——它从未发起过。
-  if (progress.status === "blocked" && !blockedRetryable && !upstreamZombie) return false;
+  if (progress.status === "blocked" && !blockedRetryable && !upstreamZombie) return repaired;
   // ③ 段全齐但没合成完：补合成（合成失败会在 merge 内标 blocked 并落对话）。
   // 必须排在 blocked 判断之后：合成失败本身就会把进度标 blocked，若不
   // 挡住，每次打开画布都会自动重试合成、重复建节点、重复落失败消息。
@@ -2846,13 +3202,13 @@ async function resumeLongVideoChain(ctx: Ctx): Promise<boolean> {
     return (await loadProject(ctx)).canvasJson !== project.canvasJson;
   }
   const pending = segs.filter((n) => !n.blobKey);
-  if (!pending.length) return false;
-  if (Date.now() - (progress.updatedAt || 0) < CHAIN_RESUME_QUIET_MS) return false;
-  // 额度防护闸门：打开/刷新/轮询本身不再是授权。下一段未授权且未
-  // 开启自动续跑（或导入冻结）→ 只落 awaiting_confirm + 一条说明，
-  // 不发起生成；已授权批次的停滞重试与开启自动续跑后才自动接力。
+  if (!pending.length) return repaired;
+  if (Date.now() - (progress.updatedAt || 0) < CHAIN_RESUME_QUIET_MS) return repaired;
+  // 额度防护闸门：自动续跑默认开启，但打开/刷新本身不是新批次授权。
+  // 下一段在已授权批次内且自动续跑开启 → 自动接力；未授权/导入冻结/
+  // 主人明确关闭自动续跑 → 只落 awaiting_confirm + 一条说明，不生成。
   const nextPending = pending[0];
-  if (nextPending && !canAutoLaunchSegment(canvas, nextPending.id)) {
+  if (nextPending && !canAutoResumeOnOpen(canvas, nextPending.id)) {
     if (progress.status !== "awaiting_confirm") {
       const batchCount = Math.min(pending.length, 6);
       const vRoute = await videoRouteInfo(ctx, nextPending.id);
@@ -2861,18 +3217,20 @@ async function resumeLongVideoChain(ctx: Ctx): Promise<boolean> {
         c.longVideoProject.status = "awaiting_confirm";
         c.longVideoProject.note = canvas.quotaGuard.frozen
           ? `导入画布已冻结：本批 ${batchCount} 段（视频渠道 ${vRoute.label}）预计 Muse 消耗 ✦${batchCount * vRoute.costPerSegment}，确认后才生成`
-          : `额度防护：本批 ${batchCount} 段（视频渠道 ${vRoute.label}）预计 Muse 消耗 ✦${batchCount * vRoute.costPerSegment}，确认后才生成（打开画布不会自动续跑）`;
+          : !canvas.quotaGuard.autoResumeEnabled
+            ? `自动续跑已关闭：本批 ${batchCount} 段（视频渠道 ${vRoute.label}）预计 Muse 消耗 ✦${batchCount * vRoute.costPerSegment}，确认续跑或重新开启自动续跑后才生成`
+            : `额度防护：自动续跑已开启，但本批 ${batchCount} 段尚未确认/代批（视频渠道 ${vRoute.label}，预计 Muse 消耗 ✦${batchCount * vRoute.costPerSegment}），确认本批后自动逐段接力，不再逐次点击`;
         c.longVideoProject.updatedAt = Date.now();
       });
       await db.insert(schema.chatMessages).values({
         role: "assistant",
-        content: `长视频《${progress.title}》还有 ${pending.length} 段未生成，已暂停等待你确认——打开或刷新画布不会自动续跑消耗额度。本批最多 ${batchCount} 段，视频渠道 ${vRoute.label}，预计 Muse 消耗 ✦${batchCount * vRoute.costPerSegment}${vRoute.isApi ? "（第三方消耗服务商自己的额度）" : `（Muse 原生生视频 ✦${COSTS.video}/段）`}。在画布顶部长视频横幅点「确认续跑本批」才会生成；也可以开启「自动续跑」让以后打开画布自动接力。`,
+        content: `长视频《${progress.title}》还有 ${pending.length} 段未生成，已暂停等待本批确认——自动续跑默认开启，但只接力已确认/已代批批次，不会擅自新开批次消耗额度。本批最多 ${batchCount} 段，视频渠道 ${vRoute.label}，预计 Muse 消耗 ✦${batchCount * vRoute.costPerSegment}${vRoute.isApi ? "（第三方消耗服务商自己的额度）" : `（Muse 原生生视频 ✦${COSTS.video}/段）`}。在画布顶部长视频横幅点「确认续跑本批」后，本批会逐段自动接力并合成，不用再逐次点击。`,
         sessionId: progress.sessionId,
       });
       ctx.invalidateQueries();
       return true;
     }
-    return false;
+    return repaired;
   }
   // ② 静默停滞：自动接力下一段（startLongVideoBatch 内部会把错误段
   // 当待生成段重试、把已完成段跳过，本批上限 6 段不变）
@@ -2902,7 +3260,7 @@ async function resumeLongVideoChain(ctx: Ctx): Promise<boolean> {
     ctx.invalidateQueries();
     return true;
   }
-  return false;
+  return repaired;
 }
 
 function base64ToBytes(b64: string): Uint8Array {
@@ -2946,8 +3304,11 @@ async function makeVideoPoster(
 
 // 给指定视频节点补海报（已有则跳过）：抽帧在 mutateCanvas 之外做，
 // 成功后才落库；失败静默（节点保持无海报，前端有兜底），不阻塞主流程。
-async function attachVideoPoster(ctx: Ctx, nodeId: string): Promise<void> {
-  const project = await loadProject(ctx);
+async function attachVideoPoster(ctx: Ctx, nodeId: string, projectId?: number): Promise<void> {
+  const project = projectId !== undefined
+    ? await loadProjectById(ctx, projectId)
+    : await loadProject(ctx);
+  if (!project) return;
   const canvas = parseCanvas(project.canvasJson);
   const node = canvas.nodes.find((n) => n.id === nodeId);
   if (!node || node.type !== "video" || !node.blobKey || node.posterBlobKey) return;
@@ -2966,7 +3327,7 @@ async function attachVideoPoster(ctx: Ctx, nodeId: string): Promise<void> {
         }
       }
     }
-  });
+  }, project.id);
 }
 
 // 参考图字节的首选来源是服务端资产存储里的原图（按节点 blobKey 直读并
@@ -3081,6 +3442,7 @@ async function spawnVideoTask(
   refs: VideoRefFrame[] = [],
   resolution?: string,
   attempt = 1,
+  orientation?: "landscape" | "portrait" | "square",
 ): Promise<{ ok: boolean; error?: string }> {
   const first = refs.find((r) => r.role === "first");
   const last = refs.find((r) => r.role === "last");
@@ -3109,9 +3471,11 @@ async function spawnVideoTask(
     : "";
   // 运镜为「无」（默认）或空时不注入任何运镜措辞，让生成服务自由决定镜头
   const cameraClause = camera && camera !== "无" ? `运镜：${camera}。` : "";
-  const fullPrompt = `${prompt}。${cameraClause}时长约 ${duration} 秒，电影感画面，主体清晰，动作连贯。${last ? "视频结尾要过渡到第二张参考图的画面构图。" : ""}${resolutionNote}`;
+  const clipSeconds = Math.max(3, Math.min(SINGLE_CLIP_MAX_SECONDS, Math.round(duration) || DEFAULT_VIDEO_SECONDS));
+  const aspectClause = orientation === "portrait" ? "画幅竖屏 9:16。" : orientation === "square" ? "画幅方形 1:1。" : "画幅横屏 16:9。";
+  const fullPrompt = `${prompt}。${cameraClause}${aspectClause}总时长约 ${clipSeconds} 秒，单条一次生成完整的 ${clipSeconds} 秒、不要拆成多条：按时间轴节拍推进——${clipBeatTimeline(clipSeconds)}；每个节拍的动作与镜头运动写清起止，节拍之间动作方向与光线连续，人物长相/服装/关键配件全程锁定不变。音频：音乐与环境声全程连续、随节拍推进不中断不重启；有台词时用短句、口型自然。电影感画面，主体清晰，动作连贯。${last ? "视频结尾要过渡到第二张参考图的画面构图。" : ""}${resolutionNote}`;
   const message = [
-    `为视频生成画布生成一条视频。只生成 1 条视频，不要生成图片，不要做其他事。`,
+    `为视频生成画布生成一条约 ${clipSeconds} 秒的视频（新模型单条可生成约 30 秒，本条 ${clipSeconds} 秒一段直出，不要拆成多条、不要只生成 10 秒左右就停）。只生成 1 条视频，不要生成图片，不要做其他事。`,
     refs.length ? `参考图已在服务端转码为校验过的基线 JPEG 并存入本 Space 资产存储（持久资产，不是临时文件）。生成前必须先按下面每张图的资产引用定位文件、复制到你自己的工作区并校验存在与字节数，校验全部通过后才调用 media.generate_video；不要重新截图、不要改动文件格式或内容、不要用其他图片替代。若任一参考图在候选路径和 find 查找后仍不存在，改走备用通道：调用本 Space 的 getMediaChunk action 按该图资产编号 blobKey 分块取回字节（参数 {blobKey, offset, length}，length 最大 4000000，按返回 totalBytes 以 offset 递增取完、各块 dataBase64 解码后按顺序拼成完整文件），保存到 ~/workspace/imagine_media/canvas-refs/ 下同名 .jpg 文件并核对字节数与 totalBytes 一致，再作为 image 条目传入。备用通道也取不到时禁止无参考图硬生成：直接调用 completeVideoNode 回报 error，写明哪张图、试过哪些路径、getMediaChunk 报什么错。` : "",
     ...frameInstruction,
     `用 media.generate_video 工具，提示词条目按顺序组装：${first ? "先放首帧参考图的 image 条目，" : ""}${extraRefs.length ? `再依次放 ${extraRefs.length} 张参考图的 image 条目，` : ""}${last ? "再放尾帧参考图的 image 条目，" : ""}最后放文本条目，文本原文如下（不要改写、不要翻译）：`,
@@ -3300,7 +3664,7 @@ function insertCandidatesIntoCanvas(
       status: "idle",
       ratio: "landscape",
       camera: "无",
-      duration: 10,
+      // 插入的是已有媒体，真实时长未知不虚标 30 秒
       sourceUrl: candidate.sourceUrl,
       sourceLabel: candidate.sourceLabel,
       genInfo: candidate.source === "web"
@@ -3530,7 +3894,9 @@ async function expandImagePrompt(
   ctx: Ctx,
   message: string,
   state?: SessionProjectState,
+  sharedCoreEnabled = false,
 ): Promise<{ title: string; prompt: string }> {
+  const coreHint = sharedCoreEnabled ? `\n${SHARED_VISUAL_CORE_IMAGE_HINT}` : "";
   const turnaround = isTurnaroundRequest(message);
   const fallbackTitle = message.replace(/^(帮我|请)?(生成|画|绘制|做|制作|创建)/, "").replace(/^[一个张幅]+/, "").trim().slice(0, 24) || "图片";
   const fallbackPrompt = turnaround
@@ -3544,7 +3910,7 @@ async function expandImagePrompt(
   const textRoute = await resolveRoute(ctx, "text");
   if (textRoute.kind === "api") {
     const text = await providerTextComplete(ctx, textRoute,
-      `用户对视频画布 Agent 说：「${message}」${stateHint}\n把这条生图需求扩写成 JSON，只输出 JSON 对象 {"title":"简短中文标题，10字内","prompt":"详细英文生图提示词：主体外观细节、服装、场景、光线、构图、风格、画质词，结尾带 no text, no watermark"}。${turnaround ? "这是角色三视图/设定图需求：prompt 只写角色外观与风格，版式由系统另行注入。" : ""}`,
+      `用户对视频画布 Agent 说：「${message}」${stateHint}${coreHint}\n把这条生图需求扩写成 JSON，只输出 JSON 对象 {"title":"简短中文标题，10字内","prompt":"详细英文生图提示词：分层写清主体外观细节、服装/材质、场景、光线方向与氛围、构图/景别、风格、细节与画质词，避免同义词堆砌；结尾带 no text, no watermark（用户明确要画面文字时除外，文字内容逐字写清）"}。${turnaround ? "这是角色三视图/设定图需求：prompt 只写角色外观与风格，版式由系统另行注入。" : ""}`,
       { usageLabel: `生图提示词扩写：${message.slice(0, 30)}` });
     const parsed = parseJsonLoose(text);
     const prompt = typeof parsed?.prompt === "string" ? parsed.prompt.trim() : "";
@@ -3557,7 +3923,7 @@ async function expandImagePrompt(
   }
   try {
     const out = await ctx.inference.complete(
-      `用户对视频画布 Agent 说：「${message}」${stateHint}\n把这条生图需求扩写成：title（简短中文标题，概括画面主体，10 字内）和 prompt（详细英文生图提示词：主体外观细节、服装、场景、光线、构图、风格、画质词，结尾带 no text, no watermark）。${turnaround ? "这是角色三视图/设定图需求：prompt 只写角色外观与风格，版式由系统另行注入，不要在 prompt 里改写或省略系统版式段。" : ""}`,
+      `用户对视频画布 Agent 说：「${message}」${stateHint}${coreHint}\n把这条生图需求扩写成：title（简短中文标题，概括画面主体，10 字内）和 prompt（详细英文生图提示词：主体外观细节、服装、场景、光线、构图、风格、画质词，结尾带 no text, no watermark）。${turnaround ? "这是角色三视图/设定图需求：prompt 只写角色外观与风格，版式由系统另行注入，不要在 prompt 里改写或省略系统版式段。" : ""}`,
       {
         schema: z.object({ title: z.string(), prompt: z.string() }),
         system: "你只做生图提示词扩写，不解释、不闲聊。",
@@ -3584,13 +3950,13 @@ async function expandImagePrompt(
 // 直达生成：建图片节点 → 真实生图 → 成功/失败都写入节点状态与对话，返回 reply
 async function runDirectImageGeneration(
   ctx: Ctx,
-  args: { message: string; sessionId: string },
+  args: { message: string; sessionId: string; sharedCoreEnabled?: boolean },
   projectId: number,
   canvas: CanvasData,
 ): Promise<{ reply: string }> {
   const db = ctx.db<typeof schema>();
   const sessionState = getSessionState(canvas, args.sessionId);
-  const { title, prompt } = await expandImagePrompt(ctx, args.message, sessionState);
+  const { title, prompt } = await expandImagePrompt(ctx, args.message, sessionState, args.sharedCoreEnabled ?? false);
   // 直达链同样先查重：同名/同角色资产已存在就复用——已有图直接引用，
   // 只有占位节点时把生成补到原节点上，不再新建第二个同名资产。
   const redoIntent = /(重新生成|重新做|重做|换一版|再做一版|新版本|另做一版)/.test(args.message);
@@ -3640,7 +4006,7 @@ async function runDirectImageGeneration(
     genStartedAt: Date.now(),
     ratio: "landscape",
     camera: "无",
-    duration: 10,
+    duration: DEFAULT_VIDEO_SECONDS,
   };
   canvas.nodes.push(node);
   await writeCanvas(ctx, projectId, canvas);
@@ -3722,7 +4088,7 @@ async function runAllCharacterAssets(
       genStartedAt: Date.now(),
       ratio: "landscape",
       camera: "无",
-      duration: 10,
+      duration: DEFAULT_VIDEO_SECONDS,
     };
     if (!existingNode) {
       canvas.nodes.push(node);
@@ -3972,10 +4338,11 @@ function detectVideoGenIntent(msg: string): boolean {
   return /(生成|做|制作|创建|拍|出)/.test(msg) && /视频/.test(msg);
 }
 
-// 长视频意图：总时长超过单条上限（约 10 秒）、需要多片段拼接成片的需求，
-// 自动激活 video-long-form 长视频 Skill（用户也可手动勾选）。解析总时长并
-// 换算条数/批次：单条约 10 秒、每条用户消息最多 6 条（单批约 60 秒），
-// 超过必须分批、等用户说「继续」再做下一批，不能用后台/定时绕过。
+// 长视频意图：总时长超过单条上限（约 30 秒）、需要多片段拼接成片的
+// 需求，自动激活 video-long-form 长视频 Skill（用户也可手动勾选）。
+// 30 秒内默认一段直出、不进长视频链（用户明确要求拆段拼接除外）；
+// >30 秒才分段，每段 ≤30 秒（60 秒=2 段、90 秒=3 段），每条用户消息
+// 最多 6 条（单批约 180 秒），超过必须分批、等用户说「继续」。
 function parseDurationSeconds(msg: string): number | null {
   const cn: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
   if (/半分钟/.test(msg)) return 30;
@@ -3988,16 +4355,27 @@ function parseDurationSeconds(msg: string): number | null {
   return null;
 }
 
-function detectLongVideoIntent(msg: string): { active: boolean; totalSeconds: number | null; clips: number; batches: number } {
+function detectLongVideoIntent(msg: string): { active: boolean; totalSeconds: number | null; clips: number; batches: number; explicitSplit: boolean} {
   const createVerb = /(做|生成|拍|制作|来一|搞一|整一)/.test(msg);
   const secs = parseDurationSeconds(msg);
   const keyword = /(长视频|长片|多片段|分段生成|拼接成片|拼成完整视频|多幕)/.test(msg);
-  const longByDuration = secs !== null && secs > 10 && /(视频|短片|片子)/.test(msg) && createVerb;
-  const active = longByDuration || (keyword && createVerb);
+  // 用户明确要求拆段拼接（如「30 秒拆 3 段拼」）时尊重其拆法；
+  // 只说「30 秒长视频」不算拆段，30 秒内仍一段直出。
+  const explicitSplit = /(拆(成)?\s*[一二两三四五六七八九十\d]+\s*段|分段生成|多片段|逐段生成|拼接成片|拼成完整视频)/.test(msg);
+  const longByDuration = secs !== null && secs > SINGLE_CLIP_MAX_SECONDS && /(视频|短片|片子)/.test(msg) && createVerb;
+  const active = longByDuration
+    || (keyword && createVerb && (secs === null || secs > SINGLE_CLIP_MAX_SECONDS || explicitSplit));
   const totalSeconds = active ? secs : null;
-  const clips = totalSeconds ? Math.ceil(totalSeconds / 10) : 0;
-  const batches = clips ? Math.ceil(clips / 6) : 0;
-  return { active, totalSeconds, clips, batches };
+  const splitCountMatch = msg.match(/拆(?:成)?\s*([一二两三四五六七八九十]|\d+)\s*段/);
+  const cnNum: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+  const explicitClips = splitCountMatch
+    ? (cnNum[splitCountMatch[1] ?? ""] ?? Number(splitCountMatch[1]) ?? 0)
+    : 0;
+  const clips = explicitClips > 1
+    ? explicitClips
+    : totalSeconds ? Math.ceil(totalSeconds / SINGLE_CLIP_MAX_SECONDS) : 0;
+  const batches = clips ? Math.ceil(clips / MAX_SEGMENTS_PER_BATCH) : 0;
+  return { active, totalSeconds, clips, batches, explicitSplit };
 }
 
 // 长视频 Skill 激活时确定性拼到回执最前面的说明：限制与批次换算不依赖
@@ -4008,15 +4386,15 @@ function longVideoHeader(
   modeExplicit = false,
 ): string {
   const math = lv.totalSeconds
-    ? `你的需求约 ${lv.totalSeconds} 秒 → 约 ${lv.clips} 条片段（每条约 10 秒），分 ${lv.batches} 批（每批最多 6 条、约 60 秒）`
-    : "你的需求属于多片段长视频，开工前先换算总时长→条数/批次";
+    ? `你的需求约 ${lv.totalSeconds} 秒 → ${lv.clips} 条片段（每条最长约 30 秒${lv.clips > 1 ? `，如 ${lv.totalSeconds} 秒按 ${Array.from({ length: lv.clips }, (_, i) => Math.min(SINGLE_CLIP_MAX_SECONDS, lv.totalSeconds! - i * SINGLE_CLIP_MAX_SECONDS)).join("+")} 秒拆` : ""}），分 ${lv.batches} 批（每批最多 6 条、约 180 秒）`
+    : "你的需求属于多片段长视频，开工前先换算总时长→条数/批次（每条最长约 30 秒）";
   const tail = lv.batches > 1
     ? "本批片段生成并合成后，等你说「继续」再做下一批；全部批次完成后再合成总片。"
     : "本批片段全部生成后自动按顺序合成一个完整视频节点。";
   const modeText = mode === "continuous"
     ? "本次用【连贯模式】（一镜到底式）：只预生成第 1 段首帧，后续段不预生成首帧，每段完成后抽真实末帧作下一段首帧/强参考接力，提示词承接上一段末尾动作/机位/光线、只写新增变化；合成剪冻结头帧+硬切+一次转码并报逐接缝帧差。适合单场景连续动作；换场景/大跳切不如分镜模式稳。"
     : `本次用【分镜模式】${modeExplicit ? "" : "（未说明模式时默认，可说「连贯/一镜到底/不要分镜」切换）"}：每段独立首帧图、切镜衔接，适合多场景/剧情短片。`;
-  return `已调用长视频生成 Skill（video-long-form · 长视频生成）。硬限制先说明：单条视频约 10 秒，每条用户消息最多生成 6 条视频，不能用后台/定时绕过。${math}。${modeText}生成顺序严格串行：全部角色三视图成功 → 首帧图（带三视图参考）→ 逐段视频 → 合成；三视图或首帧失败会暂停后续并说明，不抢跑。${tail}`;
+  return `已调用长视频生成 Skill（video-long-form · 长视频生成）。硬限制先说明：新模型单条视频一次可生成约 30 秒，30 秒内默认一段直出不拆段；总时长超过 30 秒才分段、每段最长约 30 秒，每条用户消息最多生成 6 条视频，不能用后台/定时绕过。${math}。${modeText}生成顺序严格串行：全部角色三视图成功 → 首帧图（带三视图参考）→ 逐段视频（每段提示词按本段时长写起承转合时间轴节拍）→ 合成；三视图或首帧失败会暂停后续并说明，不抢跑。${tail}`;
 }
 
 // 把用户的视频需求改写成中文视频提示词；推理失败用确定性兜底，绝不因此放弃生成
@@ -4024,7 +4402,9 @@ async function expandVideoPrompt(
   ctx: Ctx,
   intentText: string,
   mentions: AgentMention[],
+  sharedCoreEnabled = false,
 ): Promise<{ title: string; prompt: string }> {
+  const coreHint = sharedCoreEnabled ? `\n${SHARED_VISUAL_CORE_VIDEO_HINT}` : "";
   const subjects = mentions
     .filter((m) => m.kind === "image" || m.kind === "video")
     .map((m) => m.node.title)
@@ -4038,10 +4418,12 @@ async function expandVideoPrompt(
       .trim() || `${subjects} 动起来`
   ).slice(0, 24);
   const fallbackPrompt = intentText.replace(/他们|它们/g, subjects || "参考主体");
+  const wantSeconds = Math.min(SINGLE_CLIP_MAX_SECONDS, parseDurationSeconds(intentText) ?? DEFAULT_VIDEO_SECONDS);
+  const beatSpec = `这是一条约 ${wantSeconds} 秒的单段视频（一段直出、不拆段），prompt 必须按时间轴节拍写：${clipBeatTimeline(wantSeconds)}；每个节拍写清主体动作起止、镜头运动（推/拉/摇/跟/固定）与光线氛围，节拍间动作方向连续、人物锁定不变`;
   const textRoute = await resolveRoute(ctx, "text");
   if (textRoute.kind === "api") {
     const text = await providerTextComplete(ctx, textRoute,
-      `用户对视频画布 Agent 说：「${intentText}」，其中 @ 引用的参考节点是：${mentions.map((m) => `《${m.node.title}》`).join("、") || "无"}。把需求改写成 JSON，只输出 JSON 对象 {"title":"简短中文标题，16字内","prompt":"详细中文视频提示词：主体必须用参考节点的标题点名、动作起止状态、场景、运镜、氛围与节奏；严格按用户描述，不要编造新角色或新情节"}。`,
+      `用户对视频画布 Agent 说：「${intentText}」，其中 @ 引用的参考节点是：${mentions.map((m) => `《${m.node.title}》`).join("、") || "无"}。${coreHint}\n把需求改写成 JSON，只输出 JSON 对象 {"title":"简短中文标题，16字内","prompt":"详细中文视频提示词：主体必须用参考节点的标题点名、动作起止状态、场景、运镜、氛围与节奏；${beatSpec}；严格按用户描述，不要编造新角色或新情节"}。`,
       { usageLabel: `视频提示词扩写：${intentText.slice(0, 30)}` });
     const parsed = parseJsonLoose(text);
     const prompt = typeof parsed?.prompt === "string" ? parsed.prompt.trim() : "";
@@ -4053,7 +4435,7 @@ async function expandVideoPrompt(
   }
   try {
     const out = await ctx.inference.complete(
-      `用户对视频画布 Agent 说：「${intentText}」，其中 @ 引用的参考节点是：${mentions.map((m) => `《${m.node.title}》`).join("、") || "无"}。把需求改写成：title（简短中文标题，用参考主体的名字命名，16 字内）和 prompt（详细中文视频提示词：主体必须用参考节点的标题点名、动作起止状态、场景、运镜、氛围与节奏；严格按用户描述，不要编造用户没提的新角色或新情节）。`,
+      `用户对视频画布 Agent 说：「${intentText}」，其中 @ 引用的参考节点是：${mentions.map((m) => `《${m.node.title}》`).join("、") || "无"}。${coreHint}\n把需求改写成：title（简短中文标题，用参考主体的名字命名，16 字内）和 prompt（详细中文视频提示词：主体必须用参考节点的标题点名、动作起止状态、场景、运镜、氛围与节奏；${beatSpec}；严格按用户描述，不要编造用户没提的新角色或新情节）。`,
       {
         schema: z.object({ title: z.string(), prompt: z.string() }),
         system: "你只做视频提示词改写，不解释、不闲聊。",
@@ -4073,7 +4455,7 @@ async function expandVideoPrompt(
 // 参考图落盘准备（Agent 链专用）：服务端原图直读 → 转码校验 → VideoRefFrame。
 // 发起前等待并校验可读：图片刚生成完时，节点 blobKey 已登记、画布上也
 // 能显示，但服务端原图对象同步到 privileged 通道可读位置可能滞后
-// （2026-12-16《示例长视频》两张参考图同时读不到的实证）。单次读不到
+// （2026-12-16《她的一天》两张参考图同时读不到的实证）。单次读不到
 // 不许判死：按 2/4/8/15 秒退避重试读取+转码校验，全部尝试失败才点名
 // 报错，并附资产注册表状态供定位是「未登记」还是「对象未同步」。
 const REF_READ_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000];
@@ -4146,7 +4528,7 @@ async function extractMentionKeyframeNode(
       status: "idle",
       ratio: "landscape",
       camera: "无",
-      duration: 10,
+      duration: DEFAULT_VIDEO_SECONDS,
       blobKey: key,
       url,
       contentType: "image/jpeg",
@@ -4163,7 +4545,7 @@ async function extractMentionKeyframeNode(
 // @ 引用确定性生成链：建节点 → 被 @ 节点全部连线接入 → 按目标类型真实生成 → 回执说清
 async function runMentionGeneration(
   ctx: Ctx,
-  args: { message: string; sessionId: string; autoGenerate: boolean },
+  args: { message: string; sessionId: string; autoGenerate: boolean; sharedCoreEnabled?: boolean },
   projectId: number,
   canvas: CanvasData,
   mentions: AgentMention[],
@@ -4181,11 +4563,11 @@ async function runMentionGeneration(
   let title: string;
   let basePrompt: string;
   if (targetKind === "video") {
-    const exp = await expandVideoPrompt(ctx, intentText, mentions);
+    const exp = await expandVideoPrompt(ctx, intentText, mentions, args.sharedCoreEnabled ?? false);
     title = exp.title;
     basePrompt = exp.prompt;
   } else {
-    const exp = await expandImagePrompt(ctx, intentText || args.message, getSessionState(canvas, args.sessionId));
+    const exp = await expandImagePrompt(ctx, intentText || args.message, getSessionState(canvas, args.sessionId), args.sharedCoreEnabled ?? false);
     title = exp.title;
     basePrompt = exp.prompt;
   }
@@ -4202,7 +4584,7 @@ async function runMentionGeneration(
     status: "idle",
     ratio: "landscape",
     camera: "无",
-    duration: 10,
+    duration: Math.min(SINGLE_CLIP_MAX_SECONDS, parseDurationSeconds(intentText) ?? DEFAULT_VIDEO_SECONDS),
   };
   canvas.nodes.push(node);
   // 连线关联：所有被 @ 的节点 → 新节点（上游作参考输入），顺序即 @ 顺序，
@@ -4283,7 +4665,7 @@ async function runMentionGeneration(
     const genInfo = [
       capped.length ? `由 Agent @ 引用生成：${capped.map((p, i) => `参考图${i + 1}=${p.note}`).join("、")}（已作为参考图真实传入，未设首帧）` : "由 Agent @ 引用生成：无可用参考图，按纯文本生成",
       "参考图来源：服务端原图（已转码校验）",
-      "运镜 无 · 约 10 秒",
+      `运镜 无 · 约 ${node.duration ?? DEFAULT_VIDEO_SECONDS} 秒（单段直出）`,
     ].join("；");
     const mentionAttempt = nextVideoAttempt(node);
     const prepared = await prepareSpawnRefs(ctx, node.id, capped.map((p) => ({ node: p.node, role: p.role })));
@@ -4304,7 +4686,7 @@ async function runMentionGeneration(
     // 渠道按视频分类路由：选了 API 就走 API，失败停在节点不改走 Muse
     const launched = await launchVideoRouted(ctx, {
       nodeId: node.id, prompt: fullPrompt, promptDisplay: basePrompt,
-      camera: "无", duration: 10,
+      camera: "无", duration: node.duration ?? DEFAULT_VIDEO_SECONDS,
       refImages: capped.map((p) => ({ nodeId: p.node.id, title: p.node.title, dataBase64: "" })),
       museRefs: prepared.refs, museGenInfo: genInfo, attempt: mentionAttempt,
     });
@@ -4370,7 +4752,7 @@ async function runMentionGeneration(
    服务商配置存 api_providers 表（Key 只在服务端，响应只回掩码）；生成路由由
    节点 providerId 决定，缺省走 Muse 原生。异步任务落 api_jobs，客户端轮询
    pollApiJobs 推进；结果媒体下载转存本 Space blobs 后回写节点，与原生同等对待。
-   用量流水 cost=0 且标注「第三方 · 服务商 · 模型」，不冒充 Muse 额度消耗。 */
+   API 生成不自动记账（账本只自动记 Muse，API 用户手动加入）。 */
 
 const publicProviderSchema = z.object({
   id: z.number(),
@@ -4453,6 +4835,7 @@ async function storeProviderResult(
   args: {
     provider: ProviderConfig; modality: Modality; model: string;
     nodeId: string; prompt: string; result: ProviderResult; note?: string;
+    projectId?: number;
   },
 ): Promise<string> {
   const { provider, modality, model } = args;
@@ -4470,7 +4853,7 @@ async function storeProviderResult(
         node.genInfo = genInfo;
         markNodeDone(node, `第三方 API · ${provider.name} · ${model}`);
       }
-    });
+    }, args.projectId);
   } else {
     const cap = modality === "video" ? 80 * 1024 * 1024 : 32 * 1024 * 1024;
     let bytes: Uint8Array;
@@ -4500,25 +4883,27 @@ async function storeProviderResult(
         node.genInfo = genInfo;
         markNodeDone(node, `第三方 API · ${provider.name} · ${model}`);
       }
-    });
-    if (modality === "video") await attachVideoPoster(ctx, args.nodeId);
+    }, args.projectId);
+    if (modality === "video") await attachVideoPoster(ctx, args.nodeId, args.projectId);
   }
-  await logUsage(
-    ctx, `api-${modality}`,
-    `第三方${MODALITY_LABEL[modality]}生成 · ${provider.name} · ${model}：${args.prompt.slice(0, 40)}`,
-    0,
-  );
+  // API 生成不自动记账（账本只记 Muse）；渠道信息已写在节点 genInfo，
+  // 用户想记可在用量面板手动加入。
   ctx.invalidateQueries();
   return genInfo;
 }
 
-async function failProviderNode(ctx: Ctx, nodeId: string, message: string) {
+async function failProviderNode(ctx: Ctx, nodeId: string, message: string, projectId?: number) {
   await mutateCanvas(ctx, (canvas) => {
     const node = canvas.nodes.find((n) => n.id === nodeId);
     if (node) markNodeError(node, message);
-  }).catch(() => undefined);
+  }, projectId).catch(() => undefined);
   ctx.invalidateQueries();
 }
+
+// 同节点防并行重复调用：同一项目同一节点同时只跑一次第三方生成，
+// 双击/多入口并发时后到者直接报「已在生成中」，不重复调用上游计费。
+// 进程内登记；跨进程靠节点 generating+心跳的顺序门僵死判定兜底。
+const inFlightNodeGenerations = new Set<string>();
 
 // 提交第三方生成：同步完成直接落节点；异步排队落 api_jobs 并把节点置生成中，
 // waitMs 内先在本次请求里轮询等一会儿（图片/文本/音频），超时则交给 pollApiJobs。
@@ -4540,11 +4925,39 @@ async function runProviderGeneration(
     pinNode?: boolean;
     // 自动降级重试的第二次提交：不清零重试计数、不重置已用时起点
     isAutoRetry?: boolean;
+    projectId?: number;
   },
 ): Promise<{ ok: boolean; pending?: boolean; genInfo?: string; error?: string }> {
   const { provider, modality } = args;
   const model = modelFor(provider, modality, args.modelOverride);
-  const project = await loadProject(ctx);
+  const project = args.projectId !== undefined
+    ? await loadProjectById(ctx, args.projectId)
+    : await loadProject(ctx);
+  if (!project) return { ok: false, error: "所属项目不存在，没有发起生成" };
+  const flightKey = `${project.id}:${args.nodeId}`;
+  if (!args.isAutoRetry && inFlightNodeGenerations.has(flightKey)) {
+    return {
+      ok: true, pending: true,
+      genInfo: `该节点已在第三方生成中（${provider.name} · ${model}），没有重复调用 API`,
+    };
+  }
+  const ownsFlight = !inFlightNodeGenerations.has(flightKey);
+  if (ownsFlight) inFlightNodeGenerations.add(flightKey);
+  try {
+    return await runProviderGenerationInner(ctx, args, project.id);
+  } finally {
+    if (ownsFlight) inFlightNodeGenerations.delete(flightKey);
+  }
+}
+
+async function runProviderGenerationInner(
+  ctx: Ctx,
+  args: Parameters<typeof runProviderGeneration>[1],
+  projectId: number,
+): Promise<{ ok: boolean; pending?: boolean; genInfo?: string; error?: string }> {
+  const { provider, modality } = args;
+  const model = modelFor(provider, modality, args.modelOverride);
+  const project = { id: projectId };
   await mutateCanvas(ctx, (canvas) => {
     const node = canvas.nodes.find((n) => n.id === args.nodeId);
     if (node) {
@@ -4560,7 +4973,7 @@ async function runProviderGeneration(
       if (args.nodePatch) Object.assign(node, args.nodePatch);
       node.genInfo = `第三方生成中：${provider.name}（${PROVIDER_KIND_LABEL[provider.kind]}）· 模型 ${model || "（未设置）"}`.slice(0, 600);
     }
-  });
+  }, project.id);
   let submittedJobId: number | null = null;
   let phase: "submit" | "store" = "submit";
   try {
@@ -4577,7 +4990,7 @@ async function runProviderGeneration(
     if (outcome.state === "done") {
       phase = "store";
       const genInfo = await storeProviderResult(ctx, {
-        provider, modality, model, nodeId: args.nodeId,
+        provider, modality, model, nodeId: args.nodeId, projectId: project.id,
         prompt: args.promptDisplay ?? args.prompt, result: outcome.result, note: args.note,
       });
       return { ok: true, genInfo };
@@ -4604,7 +5017,7 @@ async function runProviderGeneration(
       if (polled?.state === "done") {
         phase = "store";
         const genInfo = await storeProviderResult(ctx, {
-          provider, modality, model, nodeId: args.nodeId,
+          provider, modality, model, nodeId: args.nodeId, projectId: project.id,
           prompt: args.promptDisplay ?? args.prompt, result: polled.result, note: args.note,
         });
         await db.update(schema.apiJobs).set({ status: "done", updatedAt: new Date() }).where(eq(schema.apiJobs.id, job.id));
@@ -4627,15 +5040,18 @@ async function runProviderGeneration(
         .where(eq(schema.apiJobs.id, submittedJobId))
         .catch(() => undefined);
     }
-    // 失败自动降级重试（图片/视频、被拒/超时类、只一次）：改写提示词
-    // 后仍走同一服务商同一模型，绝不静默改走 Muse。结果落盘阶段的
-    // 失败不重试（生成可能已成功，避免重复扣 API 费用）。
+    // 失败自动重试（只一次）：图片/视频被拒/超时类改写提示词降级重试；
+    // 文本/音频仅超时时缩短提示词重试。始终同一服务商同一模型，绝不
+    // 静默改走 Muse。结果落盘阶段的失败不重试（生成可能已成功，
+    // 避免重复扣 API 费用）。超时重试在节点说明里标注上游可能已计费。
+    const isTimeoutError = (e instanceof ProviderError && e.timeout) || /超时/.test(message);
     if (
       !args.isAutoRetry && phase === "submit"
-      && (modality === "image" || modality === "video")
-      && isRetryableProviderError(message)
+      && ((modality === "image" || modality === "video")
+        ? isRetryableProviderError(message)
+        : isTimeoutError)
     ) {
-      const note = `首次生成失败（${message.slice(0, 140)}），已自动改写提示词降级重试 1 次（仍走 ${provider.name} · ${model}，没有改走 Muse）`;
+      const note = `首次生成失败（${message.slice(0, 140)}），已自动${modality === "text" || modality === "audio" ? "缩短提示词" : "改写提示词降级"}重试 1 次（仍走 ${provider.name} · ${model}，没有改走 Muse${isTimeoutError ? "；首次请求上游可能已计费，以服务商账单为准" : ""}）`;
       await mutateCanvas(ctx, (canvas) => {
         const node = canvas.nodes.find((n) => n.id === args.nodeId);
         if (node) {
@@ -4647,7 +5063,7 @@ async function runProviderGeneration(
           node.error = undefined;
           node.errorAt = undefined;
         }
-      }).catch(() => undefined);
+      }, project.id).catch(() => undefined);
       ctx.invalidateQueries();
       const retried = await runProviderGeneration(ctx, {
         ...args,
@@ -4656,11 +5072,11 @@ async function runProviderGeneration(
         note: [args.note, "自动降级重试成功"].filter(Boolean).join("；"),
       });
       if (retried.ok) return retried;
-      const finalMessage = `自动降级重试 1 次后仍失败：${retried.error ?? message}。没有改走 Muse，可点节点上的「改用 Muse 原生重试」`;
-      await failProviderNode(ctx, args.nodeId, finalMessage);
+      const finalMessage = `自动${modality === "text" || modality === "audio" ? "缩短" : "降级"}重试 1 次后仍失败：${retried.error ?? message}。没有改走 Muse${isTimeoutError ? "；两次请求上游都可能已计费，以服务商账单为准" : ""}，可点节点上的「改用 Muse 原生重试」`;
+      await failProviderNode(ctx, args.nodeId, finalMessage, project.id);
       return { ok: false, error: finalMessage };
     }
-    await failProviderNode(ctx, args.nodeId, message);
+    await failProviderNode(ctx, args.nodeId, message, project.id);
     return { ok: false, error: message };
   }
 }
@@ -4678,12 +5094,14 @@ async function retryFailedApiJob(
   const modality = job.modality as Modality;
   if (modality !== "image" && modality !== "video") return { handled: false };
   if (!isRetryableProviderError(message)) return { handled: false };
-  const canvas = parseCanvas((await loadProject(ctx)).canvasJson);
+  const owner = await loadProjectById(ctx, job.projectId);
+  if (!owner) return { handled: false };
+  const canvas = parseCanvas(owner.canvasJson);
   const node = canvas.nodes.find((n) => n.id === job.nodeId);
   if (!node || (node.autoRetryCount ?? 0) >= 1) return { handled: false };
   const prompt = (node.prompt || node.text || "").trim();
   if (!prompt) return { handled: false };
-  const note = `首次生成失败（${message.slice(0, 140)}），已自动改写提示词降级重试 1 次（仍走 ${provider.name} · ${job.model}，没有改走 Muse）`;
+  const note = `首次生成失败（${message.slice(0, 140)}），已自动改写提示词降级重试 1 次（仍走 ${provider.name} · ${job.model}，没有改走 Muse${/超时/.test(message) ? "；首次任务上游可能已计费，以服务商账单为准" : ""}）`;
   await mutateCanvas(ctx, (c) => {
     const n = c.nodes.find((x) => x.id === job.nodeId);
     if (n) {
@@ -4695,7 +5113,7 @@ async function retryFailedApiJob(
       n.error = undefined;
       n.errorAt = undefined;
     }
-  }).catch(() => undefined);
+  }, job.projectId).catch(() => undefined);
   ctx.invalidateQueries();
   const upstreamImages = canvas.edges
     .filter((e) => e.to === node.id)
@@ -4726,7 +5144,7 @@ async function retryFailedApiJob(
     prompt: degradePromptForRetry(prompt, modality),
     promptDisplay: prompt,
     orientation: node.ratio ?? "landscape",
-    duration: node.duration ?? 10,
+    duration: Math.min(SINGLE_CLIP_MAX_SECONDS, node.duration ?? DEFAULT_VIDEO_SECONDS),
     camera: node.camera,
     resolution: node.resolution,
     refImageDataUris, firstFrameDataUri, lastFrameDataUri,
@@ -4734,6 +5152,7 @@ async function retryFailedApiJob(
     batchId: job.batchId || undefined,
     pinNode: Boolean(node.providerId && node.providerId !== "muse"),
     isAutoRetry: true,
+    projectId: job.projectId,
     note: "自动降级重试成功",
   });
   return { handled: true, ok: r.ok, pending: r.pending, error: r.error };
@@ -4742,9 +5161,10 @@ async function retryFailedApiJob(
 async function pollPendingApiJobs(ctx: Ctx): Promise<{ checked: number; completed: number; failed: number; pending: number }> {
   const db = ctx.db<typeof schema>();
   const project = await loadProject(ctx);
-  const jobs = (await db.select().from(schema.apiJobs).where(eq(schema.apiJobs.status, "pending"))
-    .orderBy(asc(schema.apiJobs.id)).limit(12))
-    .filter((j) => j.projectId === project.id);
+  // 所有项目的待办都推进：切走项目后第三方任务不能停摆，结果按
+  // job.projectId 写回所属项目（长视频接力只推进当前项目）。
+  const jobs = await db.select().from(schema.apiJobs).where(eq(schema.apiJobs.status, "pending"))
+    .orderBy(asc(schema.apiJobs.id)).limit(12);
   let completed = 0;
   let failed = 0;
   let checked = 0;
@@ -4757,7 +5177,7 @@ async function pollPendingApiJobs(ctx: Ctx): Promise<{ checked: number; complete
       await db.update(schema.apiJobs)
         .set({ status: "error", error: message.slice(0, 500), updatedAt: new Date() })
         .where(eq(schema.apiJobs.id, job.id));
-      await failProviderNode(ctx, job.nodeId, message);
+      await failProviderNode(ctx, job.nodeId, message, job.projectId);
       failed += 1;
       terminalJobs.push({ modality, nodeId: job.nodeId, batchId: job.batchId });
     };
@@ -4774,11 +5194,11 @@ async function pollPendingApiJobs(ctx: Ctx): Promise<{ checked: number; complete
         if (!retried.pending) {
           completed += 1;
           terminalJobs.push({ modality, nodeId: job.nodeId, batchId: job.batchId });
-          if (modality === "video") await advanceLongVideoAfterSegment(ctx, job.nodeId).catch(() => undefined);
+          if (modality === "video" && job.projectId === project.id) await advanceLongVideoAfterSegment(ctx, job.nodeId).catch(() => undefined);
         }
       } else if (retried.handled) {
         await failJob(`自动降级重试 1 次后仍失败：${retried.error ?? timeoutMessage}。没有改走 Muse，可点节点上的「改用 Muse 原生重试」`);
-        if (modality === "video") await advanceLongVideoAfterSegment(ctx, job.nodeId).catch(() => undefined);
+        if (modality === "video" && job.projectId === project.id) await advanceLongVideoAfterSegment(ctx, job.nodeId).catch(() => undefined);
       } else {
         await failJob(`${timeoutMessage}，请重试生成`);
       }
@@ -4799,17 +5219,25 @@ async function pollPendingApiJobs(ctx: Ctx): Promise<{ checked: number; complete
         await db.update(schema.apiJobs).set({ updatedAt: new Date() }).where(eq(schema.apiJobs.id, job.id));
         continue;
       }
-      const canvas = parseCanvas((await loadProject(ctx)).canvasJson);
+      const owner = await loadProjectById(ctx, job.projectId);
+      if (!owner) { await failJob("所属项目已被删除，第三方结果无处落盘"); continue; }
+      const canvas = parseCanvas(owner.canvasJson);
       const node = canvas.nodes.find((n) => n.id === job.nodeId);
+      // 先原子认领任务（pending→done 条件更新）：两个轮询并发时只有一个
+      // 能落盘/记用量，另一个直接跳过，不重复下载与回写。
+      const claimed = await db.update(schema.apiJobs)
+        .set({ status: "done", updatedAt: new Date() })
+        .where(and(eq(schema.apiJobs.id, job.id), eq(schema.apiJobs.status, "pending")))
+        .returning({ id: schema.apiJobs.id });
+      if (!claimed.length) continue;
       await storeProviderResult(ctx, {
-        provider, modality, model: job.model, nodeId: job.nodeId,
+        provider, modality, model: job.model, nodeId: job.nodeId, projectId: job.projectId,
         prompt: node?.prompt || node?.text || "", result: outcome.result,
       });
-      await db.update(schema.apiJobs).set({ status: "done", updatedAt: new Date() }).where(eq(schema.apiJobs.id, job.id));
       completed += 1;
       terminalJobs.push({ modality, nodeId: job.nodeId, batchId: job.batchId });
       // 长视频分段走第三方 API 时，段完成同样接力下一段/本批齐了自动合成
-      if (modality === "video") await advanceLongVideoAfterSegment(ctx, job.nodeId).catch(() => undefined);
+      if (modality === "video" && job.projectId === project.id) await advanceLongVideoAfterSegment(ctx, job.nodeId).catch(() => undefined);
     } catch (e) {
       const message = e instanceof Error ? e.message : "第三方任务查询失败";
       const fatal = /任务失败|返回格式异常|缺少轮询地址/.test(message)
@@ -4824,15 +5252,15 @@ async function pollPendingApiJobs(ctx: Ctx): Promise<{ checked: number; complete
           if (!retried.pending) {
             completed += 1;
             terminalJobs.push({ modality, nodeId: job.nodeId, batchId: job.batchId });
-            if (modality === "video") await advanceLongVideoAfterSegment(ctx, job.nodeId).catch(() => undefined);
+            if (modality === "video" && job.projectId === project.id) await advanceLongVideoAfterSegment(ctx, job.nodeId).catch(() => undefined);
           }
         } else if (retried.handled) {
           await failJob(`自动降级重试 1 次后仍失败：${retried.error ?? message}。没有改走 Muse，可点节点上的「改用 Muse 原生重试」`);
-          if (modality === "video") await advanceLongVideoAfterSegment(ctx, job.nodeId).catch(() => undefined);
+          if (modality === "video" && job.projectId === project.id) await advanceLongVideoAfterSegment(ctx, job.nodeId).catch(() => undefined);
         } else {
           await failJob(message);
           // 分段失败停链并说明，不悄悄改走 Muse 原生重试
-          if (modality === "video") await advanceLongVideoAfterSegment(ctx, job.nodeId).catch(() => undefined);
+          if (modality === "video" && job.projectId === project.id) await advanceLongVideoAfterSegment(ctx, job.nodeId).catch(() => undefined);
         }
       }
       else await db.update(schema.apiJobs).set({ updatedAt: new Date() }).where(eq(schema.apiJobs.id, job.id));
@@ -4841,6 +5269,7 @@ async function pollPendingApiJobs(ctx: Ctx): Promise<{ checked: number; complete
   // 顺序门接力：三视图/首帧图异步完成（或失败终结）后，已授权批次
   // 自动进入下一阶段（首帧→视频）；失败则停在顺序门明示，不抢跑。
   if (terminalJobs.some((t) => t.modality === "image")) {
+    // 顺序门只推进当前项目；其他项目的图片完成切回时自愈接力
     await continueLongVideoSequence(ctx).catch(() => undefined);
   }
   // 额度自动刷新：本轮有图片/视频任务终结，且不属于长视频分段（分段由
@@ -4865,7 +5294,7 @@ async function pollPendingApiJobs(ctx: Ctx): Promise<{ checked: number; complete
     if (needRefresh) await scheduleBalanceRefresh(ctx, "第三方异步图片/视频生成完成");
   }
   const still = await db.select().from(schema.apiJobs).where(eq(schema.apiJobs.status, "pending"));
-  return { checked, completed, failed, pending: still.filter((j) => j.projectId === project.id).length };
+  return { checked, completed, failed, pending: still.length };
 }
 
 /* ---- 统一生成入口：所有调用方只报任务，渠道由分类路由决定 ---- */
@@ -4955,12 +5384,41 @@ async function launchVideoRouted(
     await failProviderNode(ctx, args.nodeId, message);
     return { ok: false, isApi: true, routeLabel: "视频渠道不可用", error: message };
   }
-  if (target?.status === "generating" && !target.blobKey) {
+  if (target?.status === "generating" && !target.blobKey
+    && (target.genAttempt || target.genStage !== "queued")) {
     return {
       ok: true, already: true, isApi: route.kind === "api", routeLabel: route.label,
       genInfo: "该节点已在生成中，没有重复发起（额度防护：同一节点同时只跑一个视频任务）",
     };
   }
+  // 原子认领本次尝试：调用方预标 generating/queued 且无尝试号时，旧守卫
+  // 会误判「已在生成」直接返回，真实任务从未派发（段1/段2假排队实证）。
+  // 这里写入尝试号+出视频阶段，后续重复调用才会被上面的守卫挡住。
+  await mutateCanvas(ctx, (c) => {
+    const node = c.nodes.find((n) => n.id === args.nodeId);
+    if (node && !node.blobKey) {
+      markNodeGenerating(node, "video");
+      node.genAttempt = args.attempt;
+      node.error = undefined;
+      node.errorAt = undefined;
+    }
+  });
+  const failClaim = async (message: string) => {
+    await mutateCanvas(ctx, (c) => {
+      const node = c.nodes.find((n) => n.id === args.nodeId);
+      if (!node || node.blobKey) return;
+      if (args.failureMode === "idle") {
+        node.status = "idle";
+        node.genStage = "queued";
+        node.genStageAt = Date.now();
+        node.genStartedAt = undefined;
+        node.error = undefined;
+        node.errorAt = undefined;
+      } else {
+        markNodeError(node, message.slice(0, 300));
+      }
+    }).catch(() => undefined);
+  };
   const refImages = args.refImages ?? [];
   if (route.kind === "api") {
     try {
@@ -5033,15 +5491,15 @@ async function launchVideoRouted(
   };
   if (!args.museRefs && args.refFirst) {
     const r = await writeOne("first", args.refFirst, "first");
-    if (!r.ok) return { ok: false, isApi: false, routeLabel: route.label, error: r.error };
+    if (!r.ok) { await failClaim(r.error ?? "参考图准备失败"); return { ok: false, isApi: false, routeLabel: route.label, error: r.error }; }
   }
   if (!args.museRefs && args.refLast) {
     const r = await writeOne("last", args.refLast, "last");
-    if (!r.ok) return { ok: false, isApi: false, routeLabel: route.label, error: r.error };
+    if (!r.ok) { await failClaim(r.error ?? "参考图准备失败"); return { ok: false, isApi: false, routeLabel: route.label, error: r.error }; }
   }
   for (const [i, ref] of (args.museRefs ? [] : refImages).entries()) {
     const r = await writeOne("ref", ref, `ref${i}`);
-    if (!r.ok) return { ok: false, isApi: false, routeLabel: route.label, error: r.error };
+    if (!r.ok) { await failClaim(r.error ?? "参考图准备失败"); return { ok: false, isApi: false, routeLabel: route.label, error: r.error }; }
   }
   const genInfo = args.museGenInfo ?? [
     args.refFirst ? `首帧参考图：《${args.refFirst.title}》（已作为参考图传入生成）` : "首帧参考图：无",
@@ -5063,7 +5521,7 @@ async function launchVideoRouted(
       node.genInfo = genInfo.slice(0, 600);
     }
   });
-  const spawned = await spawnVideoTask(ctx, args.nodeId, args.prompt, args.camera, args.duration, refs, args.resolution, args.attempt);
+  const spawned = await spawnVideoTask(ctx, args.nodeId, args.prompt, args.camera, args.duration, refs, args.resolution, args.attempt, args.orientation ?? target?.ratio ?? "landscape");
   if (!spawned.ok) {
     const message = spawned.error ?? "视频任务启动失败";
     await mutateCanvas(ctx, (c) => {
@@ -5130,6 +5588,7 @@ const stateResponse = z.object({
   name: z.string(),
   version: z.number(),
   projectId: z.number(),
+  pendingApiJobs: z.number(),
   projects: z.array(z.object({ id: z.number(), name: z.string(), updatedAt: z.string() })),
   balance: balanceSchema,
   balanceRefresh: z.object({
@@ -5144,9 +5603,15 @@ const stateResponse = z.object({
     z.object({ id: z.number(), role: z.enum(["user", "assistant"]), content: z.string(), sessionId: z.string(), createdAt: z.string() }),
   ),
   usage: z.object({
+    // total 只算 Muse 自动记录（✦ 估算）；API 不自动记账，手动加入的
+    // amount+unit 与历史 api-auto 记录都在 items 里按 source 分开呈现。
     total: z.number(),
     items: z.array(
-      z.object({ id: z.number(), kind: z.string(), label: z.string(), cost: z.number(), createdAt: z.string() }),
+      z.object({
+        id: z.number(), kind: z.string(), label: z.string(), cost: z.number(),
+        source: z.enum(["muse", "api-auto", "api-manual"]),
+        amount: z.number().nullable(), unit: z.string(), createdAt: z.string(),
+      }),
     ),
   }),
 });
@@ -5205,33 +5670,47 @@ export const Actions = {
         .filter((n) => n.type === "video" && n.blobKey && !n.posterBlobKey)
         .slice(0, 4);
       if (posterMissing.length) {
-        let posterChanged = false;
+        const madePosters: { nodeId: string; posterBlobKey: string; posterUrl: string }[] = [];
         for (const node of posterMissing) {
           const poster = await makeVideoPoster(ctx, node.blobKey as string, node.id);
           if (poster) {
             node.posterBlobKey = poster.posterBlobKey;
             node.posterUrl = poster.posterUrl;
-            posterChanged = true;
+            madePosters.push({ nodeId: node.id, ...poster });
           }
         }
-        if (posterChanged) {
-          await db
-            .update(schema.projects)
-            .set({ canvasJson: JSON.stringify(canvas) })
-            .where(eq(schema.projects.id, project.id));
+        if (madePosters.length) {
+          // 只把海报字段合并进最新画布（CAS 重放）：旧实现把 getState 开头
+          // 读到的整张画布写回，会冲掉期间并发完成的生成结果且不升版本。
+          await mutateCanvas(ctx, (c) => {
+            for (const made of madePosters) {
+              const n = c.nodes.find((x) => x.id === made.nodeId);
+              if (n && n.blobKey && !n.posterBlobKey) {
+                n.posterBlobKey = made.posterBlobKey;
+                n.posterUrl = made.posterUrl;
+              }
+            }
+          }, project.id).catch(() => undefined);
+          const fresh = await loadProjectById(ctx, project.id);
+          if (fresh) { project = fresh; }
         }
       }
-      const chat = await db
+      // 取最近 600 条（旧实现 asc+limit 取最旧 600 条，消息超限后新进度
+      // 永远看不见）；倒序取后翻回正序展示。
+      const chat = (await db
         .select()
         .from(schema.chatMessages)
-        .orderBy(asc(schema.chatMessages.id))
-        .limit(600);
+        .orderBy(desc(schema.chatMessages.id))
+        .limit(600)).reverse();
       const usage = await db
         .select()
         .from(schema.usageLog)
         .orderBy(desc(schema.usageLog.id))
-        .limit(100);
-      const allUsage = await db.select().from(schema.usageLog);
+        .limit(150);
+      const usageTotalRows = await db
+        .select({ total: sql<number>`coalesce(sum(${schema.usageLog.cost}), 0)` })
+        .from(schema.usageLog)
+        .where(eq(schema.usageLog.source, "muse"));
       const allProjects = await db.select().from(schema.projects).orderBy(asc(schema.projects.id));
       const balanceRows = await db.select().from(schema.balanceSnapshot).orderBy(desc(schema.balanceSnapshot.id)).limit(1);
       const bal = balanceRows[0];
@@ -5239,6 +5718,10 @@ export const Actions = {
       const refreshPendingSince = refreshState?.pendingSince?.getTime() ?? 0;
       const refreshPending = Boolean(refreshPendingSince && Date.now() - refreshPendingSince < BALANCE_REFRESH_STALE_MS);
       const providerRows = await db.select().from(schema.apiProviders).orderBy(asc(schema.apiProviders.id));
+      const pendingJobRows = await db
+        .select({ n: sql<number>`count(*)` })
+        .from(schema.apiJobs)
+        .where(eq(schema.apiJobs.status, "pending"));
       return {
         buildStamp: BUILD_STAMP,
         quotaGuard: quotaGuardSummary(canvas, await videoRouteInfo(ctx), await imageRouteInfo(ctx)),
@@ -5246,6 +5729,7 @@ export const Actions = {
         name: project.name,
         version: project.version,
         projectId: project.id,
+        pendingApiJobs: pendingJobRows[0]?.n ?? 0,
         projects: allProjects.map((pr) => ({ id: pr.id, name: pr.name, updatedAt: pr.updatedAt.toISOString() })),
         balance: bal ? {
           weeklyUsedPercent: bal.weeklyUsedPercent,
@@ -5271,12 +5755,15 @@ export const Actions = {
           createdAt: m.createdAt.toISOString(),
         })),
         usage: {
-          total: allUsage.reduce((sum, u) => sum + u.cost, 0),
+          total: usageTotalRows[0]?.total ?? 0,
           items: usage.map((u) => ({
             id: u.id,
             kind: u.kind,
             label: u.label,
             cost: u.cost,
+            source: u.source,
+            amount: u.amount,
+            unit: u.unit,
             createdAt: u.createdAt.toISOString(),
           })),
         },
@@ -5289,16 +5776,28 @@ export const Actions = {
     request: z.object({
       name: z.string().trim().min(1).max(80),
       version: z.number().int().positive(),
+      // 客户端打开的是哪个项目就只能保存到哪个项目：生成期间公司/主人
+      // 切了项目时，旧页面的自动保存绝不能把旧画布覆盖到新项目上。
+      projectId: z.number().int().positive().optional(),
       canvas: canvasSchema,
     }),
     response: z.object({ ok: z.boolean(), version: z.number() }),
     async handler(ctx, args) {
       const project = await loadProject(ctx);
+      if (args.projectId !== undefined && args.projectId !== project.id) {
+        return { ok: false, version: project.version };
+      }
       if (args.version !== project.version) {
         return { ok: false, version: project.version };
       }
       const serverCanvas = parseCanvas(project.canvasJson);
-      const version = await writeCanvas(ctx, project.id, preserveServerGuardFields(serverCanvas, args.canvas), args.name);
+      const version = await writeCanvas(
+        ctx, project.id, preserveServerGuardFields(serverCanvas, args.canvas), args.name, project.version,
+      );
+      if (version === null) {
+        const fresh = await loadProject(ctx);
+        return { ok: false, version: fresh.version };
+      }
       return { ok: true, version };
     },
   }),
@@ -5361,6 +5860,13 @@ export const Actions = {
       for (const n of canvas.nodes) {
         if (n.blobKey === args.blobKey) { found = true; contentType = n.contentType; break; }
         if (n.posterBlobKey === args.blobKey) { found = true; contentType = "image/jpeg"; break; }
+        // 版本历史预览同样走双通道：旧版本媒体仍是当前项目真实引用。
+        const version = (n.versions ?? []).find((v) => v.blobKey === args.blobKey || v.posterBlobKey === args.blobKey);
+        if (version) {
+          found = true;
+          contentType = version.posterBlobKey === args.blobKey ? "image/jpeg" : version.contentType;
+          break;
+        }
       }
       if (!found) {
         for (const c of canvas.materialCandidates) {
@@ -5452,9 +5958,9 @@ export const Actions = {
       }
       const instruction =
         args.mode === "expand"
-          ? "把下面的想法扩写成一段完整的短视频剧本大纲：含开场钩子、主体内容、结尾引导，口语化，适合口播。"
+          ? "把下面的想法扩写成一段完整的短视频剧本大纲：默认按 30 秒单段视频写（0–6 秒钩子、6–15 秒推进、15–24 秒转折/高潮、24–30 秒收尾），含开场钩子、主体内容、结尾引导，口语化，适合口播；原文写了其他总时长时按该时长等比缩放节拍，超过 30 秒才拆段（每段≤30 秒）。"
           : args.mode === "storyboard"
-            ? "把下面的内容拆成分镜脚本，逐镜列出：镜号、景别、画面描述、台词/旁白、运镜。每镜一行，简洁可执行。"
+            ? "把下面的内容拆成分镜脚本：默认总时长 30 秒、单段直出，按 0–6/6–15/15–24/24–30 秒四个节拍逐镜列出镜号、时间段、景别、画面描述、台词/旁白、运镜；原文总时长超过 30 秒才拆成多段（每段≤30 秒，如 60 秒=2 段），并标注段号与接点判定（续/切）。每镜一行，简洁可执行。"
             : "润色下面的文案：保留原意，改得更口语、更有节奏感，适合短视频口播。直接给润色结果。";
       let textRoute: RouteResolution;
       try {
@@ -5510,7 +6016,7 @@ export const Actions = {
   }),
 
   requestVideo: defineAction({
-    description: "为视频节点发起真实视频生成；用户选定的首帧/尾帧与连线参考图作为真实参考图文件传给原生视频生成（连线图不自动作首帧）。",
+    description: "为视频节点发起真实视频生成（单条最长约 30 秒、默认 30 秒一段直出，提示词自动带起承转合时间轴节拍）；用户选定的首帧/尾帧与连线参考图作为真实参考图文件传给原生视频生成（连线图不自动作首帧）。",
     privileged: [privilegedContracts.verifyRefBlob, privilegedContracts.readBlobImageJpeg],
     request: z.object({
       nodeId: z.string().max(64),
@@ -5518,7 +6024,7 @@ export const Actions = {
       // 用户在面板里写的原始提示词（含 @ 标记）；生成用的 prompt 可为扩写版，节点仍保存原始版
       promptDisplay: z.string().max(4000).optional(),
       camera: z.string().max(60).default("无"),
-      duration: z.number().min(3).max(30).default(10),
+      duration: z.number().min(3).max(SINGLE_CLIP_MAX_SECONDS).default(DEFAULT_VIDEO_SECONDS),
       resolution: z.string().max(20).optional(),
       // dataBase64 允许为空：节点有服务端原图（blobKey）时客户端不传字节，
       // 服务端按 blobKey 直读原图（resolveRefImageJpeg）；传空又读不到原图
@@ -5618,18 +6124,16 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      // 节点不存在（已删除/回调串项目）直接拒绝：不落盘、不记用量、
-      // 不接力，避免孤儿成片与假用量流水。
-      {
-        const projectGuard = await loadProject(ctx);
-        const canvasGuard = parseCanvas(projectGuard.canvasJson);
-        if (!canvasGuard.nodes.some((n) => n.id === args.nodeId)) return { ok: false };
-      }
+      // 节点在哪个项目就写回哪个项目（生成期间切项目不丢成片）；所有
+      // 项目都没有这个节点（已删除）才拒绝：不落盘、不记用量、不接力。
+      const ownerProject = await findProjectContainingNode(ctx, args.nodeId);
+      if (!ownerProject) return { ok: false };
+      const activeProject = await loadProject(ctx);
+      const ownerIsActive = ownerProject.id === activeProject.id;
       // 额度防护·回调去重：过期尝试（已被新尝试取代）与同一尝试的重复
       // 回调直接忽略，不重复落盘、不重复记用量、不重复接力下一段。
       {
-        const project0 = await loadProject(ctx);
-        const canvas0 = parseCanvas(project0.canvasJson);
+        const canvas0 = parseCanvas(ownerProject.canvasJson);
         const node0 = canvas0.nodes.find((n) => n.id === args.nodeId);
         if (node0) {
           const currentAttempt = node0.genAttempt ?? 0;
@@ -5652,9 +6156,14 @@ export const Actions = {
         });
         const url = await ctx.blobs.getUrl(key);
         let promptLabel = "生视频";
+        let applied = false;
         await mutateCanvas(ctx, (canvas) => {
+          applied = false;
           const node = canvas.nodes.find((n) => n.id === args.nodeId);
-          if (node) {
+          // 并发重复回调：CAS 重放时复核完成尝试号，只应用一次、只记一次用量
+          const effAttempt = args.attempt ?? node?.genAttempt ?? 0;
+          if (node && !(effAttempt && (node.genCompletedAttempt ?? 0) >= effAttempt)) {
+            applied = true;
             node.blobKey = key;
             node.url = url;
             node.contentType = args.video?.mimeType || "video/mp4";
@@ -5664,15 +6173,18 @@ export const Actions = {
             if (node.prompt) promptLabel = `生视频：${node.prompt.slice(0, 40)}${node.genInfo ? `（${node.genInfo.slice(0, 160)}）` : ""}`;
             markNodeDone(node, "Muse 原生生视频");
           }
-        });
+        }, ownerProject.id);
+        if (!applied) return { ok: true };
         await logUsage(ctx, "video", promptLabel, COSTS.video);
         // 成片海报帧：从刚落库的成片本地抽帧作节点缩略图（不耗额度）
-        await attachVideoPoster(ctx, args.nodeId);
-        // 长视频任务链接力：本批下一段自动发起 / 本批齐了自动合成
-        const canvasAfter = parseCanvas((await loadProject(ctx)).canvasJson);
+        await attachVideoPoster(ctx, args.nodeId, ownerProject.id);
+        // 长视频任务链接力只在所属项目为当前项目时推进；切走时成片已
+        // 落回原项目，切回打开画布自愈会凭已授权批次继续接力/合成。
+        const ownerAfter = await loadProjectById(ctx, ownerProject.id);
+        const canvasAfter = parseCanvas(ownerAfter?.canvasJson ?? "{}");
         const isSegment = canvasAfter.longVideoProject?.batchSegmentIds.includes(args.nodeId) ?? false;
-        await advanceLongVideoAfterSegment(ctx, args.nodeId);
-        if (!isSegment) await scheduleBalanceRefresh(ctx, "视频节点生成完成");
+        if (ownerIsActive) await advanceLongVideoAfterSegment(ctx, args.nodeId);
+        if (!isSegment || !ownerIsActive) await scheduleBalanceRefresh(ctx, "视频节点生成完成");
       } else {
         await mutateCanvas(ctx, (canvas) => {
           const node = canvas.nodes.find((n) => n.id === args.nodeId);
@@ -5688,12 +6200,13 @@ export const Actions = {
               : raw
             ).slice(0, 300));
           }
-        });
+        }, ownerProject.id);
         // 长视频分段失败：任务链暂停并落进度/对话说明，不静默断链
-        const canvasAfter = parseCanvas((await loadProject(ctx)).canvasJson);
+        const ownerAfter = await loadProjectById(ctx, ownerProject.id);
+        const canvasAfter = parseCanvas(ownerAfter?.canvasJson ?? "{}");
         const isSegment = canvasAfter.longVideoProject?.batchSegmentIds.includes(args.nodeId) ?? false;
-        await advanceLongVideoAfterSegment(ctx, args.nodeId);
-        if (!isSegment) await scheduleBalanceRefresh(ctx, "视频节点生成失败");
+        if (ownerIsActive) await advanceLongVideoAfterSegment(ctx, args.nodeId);
+        if (!isSegment || !ownerIsActive) await scheduleBalanceRefresh(ctx, "视频节点生成失败");
       }
       ctx.invalidateQueries();
       return { ok: true };
@@ -5802,7 +6315,7 @@ export const Actions = {
   }),
 
   agentChat: defineAction({
-    description: "右侧 Agent：理解用户需求并回复。选题/方案/剧本/分镜等文本成果在聊天回复里完整给出（不自动建画布文本节点，用户明确说放到画布才建）；只有生成的图片/视频等媒体资产才落画布节点。会话项目状态（主题/主体类型/角色名单/阶段）持久化在画布里，每轮所有链路都读它继承上下文；用户说生成全部角色/动物时按名单逐个核对补齐缺失资产。三视图类生图的实际提示词逐字注入统一版式模板（左侧大近景+正/侧/背全身）。消息里的 @《标题》是引用画布已有节点作参考输入：新建节点后被 @ 节点自动连线接入，生成时按 @ 顺序作参考传入。长视频意图（总时长>约10秒/多片段拼接成片）会自动激活 video-long-form 长视频生成 Skill：先说明硬限制与批次换算、先三视图定角色与分镜表、逐段生成后自动合成完整视频节点。",
+    description: "右侧 Agent：理解用户需求并回复。选题/方案/剧本/分镜等文本成果在聊天回复里完整给出（不自动建画布文本节点，用户明确说放到画布才建）；只有生成的图片/视频等媒体资产才落画布节点。会话项目状态（主题/主体类型/角色名单/阶段）持久化在画布里，每轮所有链路都读它继承上下文；用户说生成全部角色/动物时按名单逐个核对补齐缺失资产。三视图类生图的实际提示词逐字注入统一版式模板（左侧大近景+正/侧/背全身）。消息里的 @《标题》是引用画布已有节点作参考输入：新建节点后被 @ 节点自动连线接入，生成时按 @ 顺序作参考传入。单条视频一次可生成约 30 秒：30 秒内默认一段直出（1 个视频节点、提示词按 0–30 秒起承转合时间轴写节拍，有固定角色时先三视图→首帧→单段视频）；长视频意图（总时长>30 秒/明确多片段拼接成片）会自动激活 video-long-form 长视频生成 Skill：先说明硬限制与批次换算（60 秒=2 段、90 秒=3 段、单批最多 6 段约 180 秒）、先三视图定角色与分镜表、逐段生成后自动合成完整视频节点。Skill 只注入已启用项的核心规则：shared-visual-core 共享视觉核心（六段式/镜头卡/电影术语/图片写法/质检，适配 Muse 自家 30 秒模型）为推荐套、默认启用，用户停用（disabledSkillIds）后绝不注入，长视频自动激活同样服从停用；与已有 8 维度/角色一致性/长视频连贯重叠处以已有规则为准。",
     privileged: [
       privilegedContracts.searchWebImages,
       privilegedContracts.verifyRefBlob,
@@ -5817,6 +6330,10 @@ export const Actions = {
       message: z.string().trim().min(1).max(8000),
       sessionId: z.string().max(64).default("default"),
       skillIds: z.array(z.string().max(64)).max(5).default([]),
+      // 用户明确停用的 Skill：停用优先于启用名单，服务端绝不注入
+      // （含长视频 Skill 的意图自动激活）。未停用也未启用的长视频
+      // Skill 仍按长视频意图自动激活，保持既有行为。
+      disabledSkillIds: z.array(z.string().max(64)).max(15).default([]),
       selectedNodeId: z.string().max(64).optional(),
       autoGenerate: z.boolean().default(true),
       // 输入框 @ 选择器选中时绑定的节点（id+标题）：@《标题》按 id 优先解析，
@@ -5829,6 +6346,7 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), reply: z.string(), error: z.string().optional() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      await repairLongVideoRegistration(ctx).catch(() => false);
       const project = await loadProject(ctx);
       const canvas = parseCanvas(project.canvasJson);
       // @ 引用先解析：被 @ 的节点是参考输入，不是生成目标。意图识别在剥离
@@ -5837,16 +6355,25 @@ export const Actions = {
       const intentText = stripMentionTokens(args.message);
       const videoIntent = detectVideoGenIntent(intentText);
       const imageIntent = detectImageGenIntent(intentText);
-      // 长视频意图自动激活 video-long-form Skill（无需手动勾选）；手动勾选时同样生效
+      // Skill 开关：只注入已启用项；明确停用的绝不注入（停用优先于
+      // 启用名单与意图自动激活）。共享视觉核心默认启用由客户端推荐套
+      // 保证，服务端只认本轮名单——停用后直达/@引用扩写链同样不带。
+      const disabledSkillIds = new Set(args.disabledSkillIds);
+      const enabledSkillIds = args.skillIds.filter((id) => !disabledSkillIds.has(id));
+      const sharedCoreEnabled = enabledSkillIds.includes(SHARED_VISUAL_CORE_ID);
+      const agentArgs = { ...args, skillIds: enabledSkillIds, sharedCoreEnabled };
+      // 长视频意图自动激活 video-long-form Skill（无需手动勾选，用户
+      // 明确停用时除外）；手动启用时同样生效
       const longVideo = detectLongVideoIntent(intentText);
-      const longFormActive = longVideo.active || args.skillIds.includes("builtin-video-long-form");
+      const longFormActive = enabledSkillIds.includes("builtin-video-long-form")
+        || (longVideo.active && !disabledSkillIds.has("builtin-video-long-form"));
       // 长视频模式：说「连贯/一镜到底/不要分镜」→连贯模式；说分镜/多场景
       // →分镜模式；未说明沿用已有进度模式，新项目默认分镜并在回执注明。
       const detectedMode = detectLongVideoMode(intentText);
       const effectiveMode: LongVideoMode = detectedMode
         ?? canvas.longVideoProject?.mode
         ?? "storyboard";
-      const complexWorkflowSkill = args.skillIds.some((id) =>
+      const complexWorkflowSkill = enabledSkillIds.some((id) =>
         ["builtin-workflow", "builtin-image-storyboard", "builtin-video-multi-shot", "builtin-video-long-form"].includes(id),
       ) || longVideo.active;
       const unresolvedNote = unresolved.length
@@ -5857,7 +6384,7 @@ export const Actions = {
       if (mentions.length && (videoIntent || imageIntent) && !complexWorkflowSkill) {
         try {
           const r = await runMentionGeneration(
-            ctx, args, project.id, canvas, mentions, unresolved,
+            ctx, agentArgs, project.id, canvas, mentions, unresolved,
             videoIntent ? "video" : "image", intentText,
           );
           return { ok: true, reply: r.reply };
@@ -5924,7 +6451,7 @@ export const Actions = {
         return { ok: true, reply };
       }
       // 找素材意图（区别于生成意图）：三路检索后列候选/直接插入，不走生成规划
-      const material = await handleMaterialMessage(ctx, args, project.id, canvas);
+      const material = await handleMaterialMessage(ctx, agentArgs, project.id, canvas);
       if (material) return { ok: true, reply: material.reply };
       // 「生成所有的动物/全部角色」→ 按会话项目状态的角色名单逐个核对补齐：
       // 缺几个补几个、本轮补完，不再只生 1–2 张让用户反复说「继续」。
@@ -5938,7 +6465,7 @@ export const Actions = {
       if (imageIntent && args.autoGenerate && !complexWorkflowSkill) {
         let direct: { reply: string };
         try {
-          direct = await runDirectImageGeneration(ctx, args, project.id, canvas);
+          direct = await runDirectImageGeneration(ctx, agentArgs, project.id, canvas);
         } catch (e) {
           const errText = e instanceof Error ? e.message : "生图失败";
           await db.insert(schema.chatMessages).values([
@@ -6025,41 +6552,56 @@ export const Actions = {
         ? refNodes.map((n) => `- [${n.type}] 《${n.title}》${n.id === args.selectedNodeId ? "（当前选中）" : "（上游）"}${n.text ? ` 文本：${n.text.slice(0, 600)}` : ""}${n.prompt ? ` 提示词：${n.prompt.slice(0, 300)}` : ""}${n.url ? "（已有媒体）" : ""}`).join("\n")
         : "（无选中引用）";
       const builtinSkills: Record<string, { name: string; content: string }> = {
+        [SHARED_VISUAL_CORE_ID]: { name: "shared-visual-core · 共享视觉核心", content: SHARED_VISUAL_CORE_CONTENT },
         "builtin-core": { name: "core · 通用创作", content: "通用创作总控：先判断用户要的是文本、图片还是视频，再选最短路径落节点。执行契约：每个产物一个节点、节点标题简短可引用、上下游用 connect 连线；提示词统一按「主体+动作/状态+场景+光线+镜头+风格」结构写；不确定的细节在 reply 里说明，不编造已生成的结果。" },
-        "builtin-workflow": { name: "workflow · 创作工作流", content: "端到端工作流编排：顺序是「想法 → 剧本/分镜（先在 reply 里完整给出）→ 角色参考图 → 分镜图片 → 视频」，每一步产出是下一步输入。执行契约：文本成果只进 reply 与项目状态，不建文本节点（除非用户明确要求放到画布）；媒体节点逐级连线（受单次生图4张/生视频1条上限约束，超出的节点先建好并在 reply 说明待生成），节点标题带步骤序号。" },
-        "builtin-script": { name: "script · 剧本开发", content: "短视频剧本：3 秒钩子、冲突推进、信息增量、结尾反转或行动引导；台词口语化、单句不超过 20 字；标注每段预计时长与画面。执行契约：完整剧本直接写进 reply（Markdown 排版），并把全部主角登记进 project.characters、阶段推进到「剧本」；不建文本节点（除非用户明确说放到画布），不直接生图。" },
+        "builtin-workflow": { name: "workflow · 创作工作流", content: "端到端工作流编排：顺序是「想法 → 剧本/分镜（先在 reply 里完整给出）→ 角色参考图 → 首帧图片 → 视频」，每一步产出是下一步输入。时长口径：单条视频一次可生成约 30 秒，30 秒内只建 1 个视频节点一段直出（提示词按 0–30 秒起承转合时间轴写节拍），总时长>30 秒才分段（每段≤30 秒）。执行契约：文本成果只进 reply 与项目状态，不建文本节点（除非用户明确要求放到画布）；媒体节点逐级连线（受单次生图4张/生视频1条上限约束，长视频同批最多 6 段由任务链接力，超出的节点先建好并在 reply 说明待生成），节点标题带步骤序号。"},
+        "builtin-script": { name: "script · 剧本开发", content: "短视频剧本：默认按 30 秒单段写起承转合时间轴（0–6 秒钩子、6–15 秒冲突推进/信息增量、15–24 秒转折或高潮、24–30 秒结尾反转或行动引导）；台词口语化、单句不超过 20 字，30 秒口播约 110–130 字；标注每个节拍的时间段与画面。总时长>30 秒才拆段（每段≤30 秒，如 60 秒=2 段）。执行契约：完整剧本直接写进 reply（Markdown 排版），并把全部主角登记进 project.characters、阶段推进到「剧本」；不建文本节点（除非用户明确说放到画布），不直接生图。"},
         "builtin-image": { name: "image · 图片生成", content: "单图生成：把需求扩写成英文生图提示词，结构为「主体细节、场景、光线、构图/景别、风格、画质词」，负面约束写进提示词尾部（no text, no watermark 等）。执行契约：建图片节点并自动生成；用户给了比例/风格时严格遵守，标题概括画面主体。" },
         "builtin-image-storyboard": { name: "image-storyboard · 分镜图", content: "分镜图序列：先在 reply 里完整给出分镜脚本（镜号/景别/画面/台词/运镜），再为每个镜头建图片节点，图片提示词重复同一角色与场景的关键特征保证连贯，镜头间景别有变化。执行契约：分镜图连线引用角色三视图；图多于 4 张时先建全部节点、自动生成前 4 张并说明；分镜脚本不建文本节点（除非用户明确要求放到画布）。" },
         "builtin-image-character-sheet": { name: "image-character-sheet · 角色设定图", content: "角色定妆：角色外观设定（脸型/发型或毛色花纹/服装/配饰/体型）先写进 reply 并登记进 project.characters，再建三视图图片节点。三视图版式由系统逐字注入统一模板，prompt 只写角色外观：横版宽图从左到右——(1) 左侧约三分之一宽的大近景照（人物为正面面部特写，宠物为头部/面部大近景）、(2) 正面全身站姿、(3) 正侧面全身站姿、(4) 背面全身站姿；四个形象是同一个角色，外观特征完全一致；中性站姿、全身完整入镜不裁切；浅色纯背景、无道具、无文字标签；风格跟随用户描述，没指定时按角色描述推断、不写死动漫风。执行契约：不建设定文本节点（除非用户明确要求放到画布）；后续镜头连线引用三视图图片并在提示词重复关键外观特征；多镜头时镜头方向可变、角色不变。" },
-        "builtin-video": { name: "video · 视频生成", content: "视频生成总控：中文视频提示词按「主体动作（起止状态）+场景+运镜+氛围+节奏」写，动作单一明确、避免多动作堆叠。执行契约：建视频节点并自动发起生成（单次 1 条）；有参考图片节点时连线到视频节点，并在 reply 说明可在视频节点把该图设为首帧参考图真实传入生成。" },
-        "builtin-video-single-shot": { name: "video-single-shot · 单镜头视频", content: "单镜头一镜到底：一个连续镜头内完成叙事，提示词写清起始画面、主体运动轨迹、镜头运动（推/拉/摇/跟）与结束画面，不切镜。执行契约：只建 1 个视频节点，提示词包含明确的起止状态与运镜路径。" },
-        "builtin-video-multi-shot": { name: "video-multi-shot · 多镜头视频", content: "多镜头剪辑式视频（短多镜头）：先分镜文本节点拆镜（每镜景别/动作/时长），再逐镜建视频节点并依次连线，镜头间保持角色、场景、光线一致。执行契约：单次自动生成第 1 条，其余视频节点建好待生成并在 reply 说明顺序。分工：总时长超过约 10 秒、需要多片段逐段生成再拼接成一部完整长片的，走 video-long-form 长视频生成 Skill，不用本 Skill。" },
+        "builtin-video": { name: "video · 视频生成", content: "视频生成总控：单条视频一次可生成约 30 秒，默认 30 秒一段直出、只建 1 个视频节点。中文视频提示词按「人物锁定（逐字复用）+场景+起承转合时间轴节拍+镜头运动+音频+硬性约束」写：0–6 秒起（钩子/建立）、6–15 秒承（推进）、15–24 秒转（变化/高潮）、24–30 秒合（收尾落点），每个节拍写清动作起止与运镜，节拍间方向与光线连续；用户给了更短时长时节拍等比缩放。总时长>30 秒才走 video-long-form 分段。执行契约：建 1 个视频节点并自动发起生成；有固定角色时先三视图→首帧图→单段视频顺序生成；有参考图片节点时连线到视频节点，并在 reply 说明可在视频节点把该图设为首帧参考图真实传入生成。"},
+        "builtin-video-single-shot": { name: "video-single-shot · 单镜头视频", content: "单镜头一镜到底（单条最长约 30 秒）：一个连续镜头内完成叙事，提示词按时间轴节拍写清起始画面、主体运动轨迹、镜头运动（推/拉/摇/跟/环绕）与结束画面，不切镜；30 秒版节拍：0–6 秒建立、6–15 秒推进、15–24 秒转折、24–30 秒收尾停留。执行契约：只建 1 个视频节点（默认 30 秒），提示词包含明确的起止状态与运镜路径；超过 30 秒的连续叙事走 video-long-form 连贯模式末帧接力。"},
+        "builtin-video-multi-shot": { name: "video-multi-shot · 多镜头视频", content: "多镜头剪辑式视频：单条最长约 30 秒，30 秒内的多镜头优先写进同一条视频的提示词时间轴（0–6/6–15/15–24/24–30 秒节拍内切镜，注明每镜景别/动作/运镜），只建 1 个视频节点一段直出，不逐镜拆节点。执行契约：单次自动生成这 1 条；用户明确要逐镜独立节点对比时才逐镜建节点。分工：总时长超过 30 秒、需要多片段逐段生成再拼接成一部完整长片的，走 video-long-form 长视频生成 Skill，不用本 Skill。"},
         "builtin-video-long-form": { name: "video-long-form · 长视频生成", content: [
-          "多片段长视频成片流程（总时长 > 约 10 秒、需要多条拼接时用本 Skill；短单条/短多镜头不用）。",
-          "【硬限制】单条视频约 10 秒；每条用户消息最多生成 6 条视频，单批最多约 60 秒；不能用后台/定时/旁聊绕过。超过 60 秒必须分批：每批生成并拼接后等用户发「继续」再做下一批。开工前先换算总时长→条数/批次并在 reply 开头告诉用户（例：60 秒=6 条 1 批，90 秒=9 条 2 批，120 秒=12 条 2 批），并提前拆好全部片段的分镜提示词。",
+          "多片段长视频成片流程（总时长 > 30 秒、需要多条拼接时用本 Skill；30 秒内一段直出不用本 Skill，用户明确要求拆段拼接除外）。",
+          "【硬限制】单条视频一次可生成约 30 秒；30 秒内默认一段直出（1 个节点、不拆段、不合成）。总时长>30 秒才分段，每段≤30 秒（末段取余数，如 45 秒=30+15）；每条用户消息最多生成 6 条视频，单批最多约 180 秒；不能用后台/定时/旁聊绕过。超过 180 秒必须分批：每批生成并拼接后等用户发「继续」再做下一批。开工前先换算总时长→条数/批次并在 reply 开头告诉用户（例：60 秒=2 条 1 批，90 秒=3 条 1 批，180 秒=6 条 1 批，210 秒=7 条 2 批），并提前拆好全部片段的分镜提示词。每段提示词内部再按本段时长写起承转合时间轴节拍（30 秒段：0–6/6–15/15–24/24–30 秒）。",
           "【先定角色】先生成主角三视图设定图（四联：左侧大头近景约占 1/3 宽 + 正面全身 + 正侧面全身 + 背面全身，同一服装/比例/配色）；之后每条视频都带三视图作参考。角色特征描述（锁定词）逐字照用、不缩写；颜色写 RGB 范围；描述顺序：脸→眼睛→眉鼻唇→头发→左右特征（只在一侧、另一侧明确写没有任何）→上身→下身→鞋→材质。双主角各一份独立锁定词。皮肤按年龄性别分开写；妆容在视频提示词里写得比定格图更淡。小道具只做固定场景物、不手持跨段；删掉会召唤新物体的词（如腕部全息）。一致性优先动漫风，写实风格要在 reply 提示更易漂移。",
           "【分镜表】先在 reply 里完整给出分镜表（每幕列 场景/动作/机位/接点判定/路线（首帧图或无首帧）/声音/首帧图状态），并存入项目状态供续推；不自动建分镜文本节点（除非用户明确说放到画布）。用户确认后再逐段生成；用户已给完整脚本且明确直接生成时可跳过确认。动作设计遵循实测规律：站定正对镜头近景最稳，大动作拆成小步，侧背/转身/跳舞易漂移、尽量避免或拆解。",
           "【接点判定】每个接点在生成前判定并写进分镜表：续=同人同景同机位、动作未完直接续；切=动作继续但换机位，方向不反；匹配=形状/构图/动作呼应衔接；搭桥=用低信息共同状态遮住切点。不默认尾帧硬接，不保机位相同，保人物、动作方向、动作节点。",
           "【首帧图路线】默认每段先生成分镜首帧图：第 1 段输入三视图+原始参考；第 2 段起输入上一段尾帧+三视图+原始参考，传图顺序与用途在提示词里写清。首帧图提示词与视频的场景/光线/机位一致，只写开头姿势。生成后核对脸/头发/服装/道具/背景/朝向，不过关只改一个变量重生成，不过关不生成视频。尾帧里丢掉或变了的东西，要在下一段首帧图提示词里明写修回；禁止凭想象描述尾帧。例外：同场景同机位续走可无首帧图，直接用三视图+上一段尾帧生成，提示词注明尾帧是软参考、非锁定；换场景必须用首帧图。每段走哪条路线写进分镜表。尾帧只能作参考图、不是首帧，禁止声称首帧锁定；截尾帧后要打开核对景别/位置/姿势/道具/背景/光影/朝向与漂移。",
-          "【每段提示词三段式】1) 参考图清单：逐项写实际看到的尾帧/首帧图内容与漂移点；2) 保留项：角色形象全文逐字复述、道具位置与状态、场景光影、具体禁止清单（眼睛不变色、无文字/标志/徽标、无额外装置、关键配件每帧都在、左右特征只在一侧）；3) 只写唯一的新变化，以及如何承接上一段的结束状态。角色词/故事/机位/质感/硬约束分块写、不混写。",
+          "【每段提示词三段式】1) 参考图清单：逐项写实际看到的尾帧/首帧图内容与漂移点；2) 保留项：角色形象全文逐字复述、道具位置与状态、场景光影、具体禁止清单（眼睛不变色、无文字/标志/徽标、无额外装置、关键配件每帧都在、左右特征只在一侧）；3) 本段新变化按时间轴节拍写（30 秒段：0–6 秒起、6–15 秒承、15–24 秒转、24–30 秒合；更短段等比缩放），每节拍写动作起止+镜头运动，并写明如何承接上一段的结束状态、段尾动作放缓以易承接姿态收尾。角色词/故事/机位/质感/硬约束分块写、不混写。",
           "【两种模式·必须在分镜表注明用哪种】A 分镜模式（默认，多场景/剧情）：每段独立首帧图、切镜衔接，每段建首帧图节点并连三视图→首帧→视频。B 连贯模式（一镜到底式，用户说连贯/一镜到底/不要分镜时用）：只建第 1 段首帧图节点，后续段禁止建/生成预置首帧图——每段完成后系统抽真实末帧作下一段首帧/强参考，段提示词写明承接上一段末尾动作/机位/光线、只写新增变化、人物锁定逐字复用；合成剪冻结头帧+硬切+一次转码并报帧差。未说明模式默认 A 并在分镜表注明可切换。",
           "【严格串行顺序门】生成顺序：全部角色三视图成功 → 首帧图（生成时带对应三视图作参考，图片 API 不支持参考时提示词逐字锁定人物）→ 逐段视频 → 合成。三视图或首帧失败/未完成时后续一律不发起，系统会停链明示；规划时不要把视频段排在三视图/首帧之前，也不要声称已并行生成。画布上依次落：三视图节点、首帧图节点（连贯模式只有第 1 段）、各段视频节点，并连线关联。全部片段生成完后自动按顺序拼接成完整视频节点；多批时每批先合成，全部批次完成后再合成总片。",
           "【平台执行契约】单条消息内：分镜表先在 reply 里完整给出并存入项目状态（不建分镜文本节点，除非用户明确要求放到画布）；再建好三视图节点、本批各段的首帧图/视频节点并连线（已有同名/同角色/同段号节点一律复用、不重建）；普通图片一次最多自动生成 4 张。视频分段登记进长视频进度后，同一批（最多 6 段）由服务端任务链逐段顺序接力生成：一段完成自动发起下一段，本批齐了自动合成完整视频，不需要用户逐段发「继续」；超过 6 段的下一批才等用户说「继续」。禁止声称未生成的段已生成，禁止声称「一条消息只能生成 1 条视频」。",
-          "【交片自检与汇报】抽每个接点第 1 秒与段中帧、每段 1/3/5/7/9 秒帧，核对脸/头发/服装/眼睛颜色/关键配件/道具/文字标志；能自动核对的做，不能的如实说明，不许只报成功。汇报用结构化 Markdown：本批幕次与接点判定、规格（总时长/条数/批次）、每段实际传图清单、漂移与修复、自检结果、已知限制。",
+          "【交片自检与汇报】抽每个接点第 1 秒与段中帧、每段约 3/10/18/27 秒帧（30 秒段的节拍中点），核对脸/头发/服装/眼睛颜色/关键配件/道具/文字标志；能自动核对的做，不能的如实说明，不许只报成功。汇报用结构化 Markdown：本批幕次与接点判定、规格（总时长/条数/批次/每段秒数）、每段实际传图清单、漂移与修复、自检结果、已知限制。",
         ].join("\n") },
-        "builtin-video-extension": { name: "video-extension · 视频延展", content: "在已有视频/图片基础上延展：引用选中节点与其上游，续写下一段动作或换角度重拍同一主体，保持角色与场景一致，提示词写明与上一段的衔接点。执行契约：新建视频节点并从原节点连线过来；无选中节点时先在 reply 请用户选中要延展的节点，不凭空新建无关内容。" },
+        "builtin-video-extension": { name: "video-extension · 视频延展", content: "在已有视频/图片基础上延展：引用选中节点与其上游，续写下一段（单段最长约 30 秒）动作或换角度重拍同一主体，保持角色与场景一致，提示词写明与上一段的衔接点并按 0–30 秒时间轴写节拍。执行契约：新建 1 个视频节点并从原节点连线过来；无选中节点时先在 reply 请用户选中要延展的节点，不凭空新建无关内容。"},
         "builtin-video-editing": { name: "video-editing · 视频剪辑", content: "剪辑编排：把画布已有图片/视频节点按叙事顺序整理并依次连线，给出每段时长与转场建议文本节点。执行契约：优先复用已有媒体节点，不重复生成；缺镜头时才补建图片/视频节点并标注缺口。" },
         "builtin-audio": { name: "audio · 音频", content: "音频方案：对白/旁白文案、BGM 风格与音效点。执行契约：台词与旁白写成文本节点（标注语气、停顿、预计时长），BGM/音效需求写成文本节点并连线到对应视频节点；不声称已生成音频文件（音频需用户上传到音频节点）。" },
         "builtin-organize": { name: "organize · 画布整理", content: "整理画布：按连线关系从左到右分层排布（arrange 动作即按此规则执行：源节点在左、下游逐列向右，不同工作流上下分块，孤立节点单独成块）、补齐明显缺失的连线，标题不规范时用 update_node 改名。执行契约：必须包含 arrange 动作；只整理不生成新媒体，不删除任何节点（除非用户明确要求）。" },
         "builtin-materials": { name: "materials · 找素材", content: "找现成素材而不是生成：检索资产库（其他项目已生成/已上传媒体与预设）、当前/其他项目节点、公开网络图片，列出带来源的候选，用户点选或说「都放上去/前3张放上去」后插入画布；明确数量并说放到画布时直接插入。执行契约：网络图片下载转存并标注来源页面，搜不到如实说，绝不用生成图冒充搜索结果。" },
       };
+      // 共享视觉核心按需注入：本轮与图片/视频/分镜/剧本/角色相关才带
+      // 入规划提示，纯文本闲聊/整理/找素材不整包塞入（防文本 API 超时）；
+      // 停用时 sharedCoreEnabled=false，任何链路都不注入。
+      const selectedNode = args.selectedNodeId
+        ? canvas.nodes.find((n) => n.id === args.selectedNodeId)
+        : undefined;
+      const sharedCoreRelevant = sharedCoreEnabled && (
+        videoIntent || imageIntent || longVideo.active || mentions.length > 0
+        || selectedNode?.type === "image" || selectedNode?.type === "video"
+        || /(视频|图片|生图|分镜|剧本|脚本|镜头|角色|海报|封面|动画|短片|画面|提示词|三视图|设定图)/.test(intentText)
+      );
       const activeSkills = [
-        // 长视频意图自动激活：未手动勾选也注入长视频 Skill 契约
-        ...(longFormActive && !args.skillIds.includes("builtin-video-long-form")
+        // 长视频意图自动激活：未手动启用也注入长视频 Skill 契约
+        // （用户明确停用时 longFormActive=false，不注入）
+        ...(longFormActive && !enabledSkillIds.includes("builtin-video-long-form")
           ? [builtinSkills["builtin-video-long-form"] as { name: string; content: string }]
           : []),
-        ...args.skillIds.filter((id) => builtinSkills[id]).map((id) => builtinSkills[id] as { name: string; content: string }),
-        ...canvas.skills.filter((sk) => args.skillIds.includes(sk.id)),
+        ...enabledSkillIds
+          .filter((id) => builtinSkills[id] && (id !== SHARED_VISUAL_CORE_ID || sharedCoreRelevant))
+          .map((id) => builtinSkills[id] as { name: string; content: string }),
+        ...canvas.skills.filter((sk) => enabledSkillIds.includes(sk.id)),
       ];
       const skillText = activeSkills.length
         ? activeSkills.map((sk) => `### Skill：${sk.name}\n${sk.content.slice(0, 6000)}`).join("\n\n")
@@ -6073,24 +6615,30 @@ export const Actions = {
       let plan: z.infer<typeof planSchema>;
       try {
         plan = await ctx.inference.complete(
-          `${skillText ? `已激活 Skill（按其创作方式执行，用户当前要求优先）：\n${skillText}\n\n` : ""}对话历史：\n${historyText || "（无）"}\n\n会话项目状态（持久化，必须继承）：\n${projectStateText}\n\n当前画布节点：\n${canvasSummary}\n\n引用节点（选中+上游）：\n${refText}\n\n用户 @ 引用（参考输入，不是生成目标）：\n${mentionText}\n\n用户新消息：${args.message}`,
+          `${skillText ? `已启用 Skill（只注入已启用项的核心规则；共享视觉核心只取本轮模态相关段，用户当前要求优先）：\n${skillText}\n\n` : ""}对话历史：\n${historyText || "（无）"}\n\n会话项目状态（持久化，必须继承）：\n${projectStateText}\n\n当前画布节点：\n${canvasSummary}\n\n引用节点（选中+上游）：\n${refText}\n\n用户 @ 引用（参考输入，不是生成目标）：\n${mentionText}\n\n用户新消息：${args.message}`,
           {
             schema: planSchema,
             system: [
               "你是视频生成画布右侧的 Agent，能直接控制画布：添加图片/视频/生成配置节点、连接节点、整理画布。",
+              ...(sharedCoreRelevant
+                ? ["【共享视觉核心已启用】只取与本轮模态相关段：视频按六段式骨架+镜头卡（主运镜≤2 种）+精简电影术语（技术词≤8）写 30 秒一段直出提示词；图片按主体/构图/光线/风格/文字渲染/参考图分工写。与已有 8 维度/角色一致性逐字 RGB/长视频连贯重叠处以已有规则为准，不重复堆叠。"]
+                : []),
               "【方案在聊天、生成才上画布】选题、方案、剧本、脚本、分镜、角色/场景设定说明等文本成果，一律在 reply 里用 Markdown 完整给出全文（标题/列表/分段排版），不要只给摘要、不要把全文塞进画布文本节点。默认不要用 add_text 建文本节点；只有用户明确说「放到画布/建文本节点/插入画布」时才用 add_text。只有真正生成的媒体资产（角色图、场景图、图片、视频、音频）才用 add_image/add_video 落画布节点。同一句同时要脚本+资产时：reply 先给完整脚本，再给资产动作，顺序不能反。",
               "【项目状态继承，必须遵守】先读「会话项目状态」：当前主题、主体类型、角色名单、已选方案、已定稿剧本、当前阶段都是既定事实。用户后续消息省略主语时默认继承——例如项目主体是宠物时，用户说「设计武林决斗、把人物资产做出来」，做的是宠物版武林决斗、资产是名单里的宠物角色，绝不能生成人类角色；用户口中的「人物资产」在宠物项目里就是角色资产。只有用户明确说换题材/换角色/换主体时才改。每轮都要在 project 字段返回更新后的完整项目状态（主题、主体类型、已选方案、全部角色名单含物种与设定、场景、阶段）；写了剧本就把剧本里的全部主角逐个登记进 characters（名字+物种+外观/性格设定），不要漏。",
               "用户要求创作、生成、添加、修改画布内容时，给出 actions 并在 reply 里说明做了什么（文本成果给全文，见上）；只是提问聊天时 actions 给空数组，正常回答。用户没要求生成视频时不要建视频节点、不要发起视频生成（只要脚本+资产就只做脚本+资产）。",
               "消息里的 @《标题》是用户对画布已有节点的引用：被引用的节点是参考输入，禁止把引用对象本身重新生成一遍（例如引用《X三视图》不等于要生成三视图），生成目标以用户的文字描述为准；若新建了图片/视频/生成配置节点，用 connect 把引用节点连到新节点作为上游参考。",
               "add_image 的 prompt 写详细英文生图提示词（主体、场景、光线、风格）；add_video 的 prompt 写详细中文视频提示词（主体动作、场景、运镜）；角色/场景参考图用 add_image 建图片节点，prompt 写英文参考图提示词。三视图/设定图的 prompt 只写角色外观，版式由系统逐字注入统一模板（左侧大近景+正/侧/背全身），不要改写版式。",
-              "connect 用 fromTitle/toTitle 引用节点标题（可以是本次新建的节点）。一次最多生成 4 张图、1 条视频；需要更多时先建节点并在 reply 说明。",
+              "connect 用 fromTitle/toTitle 引用节点标题（可以是本次新建的节点）。一次最多生成 4 张图、1 条普通视频（长视频同批最多 6 段由任务链接力）；需要更多时先建节点并在 reply 说明。",
+ "单条视频一次可生成约 30 秒。用户要的视频总时长 ≤30 秒（或没说时长）时，只建 1 个视频节点一段直出，禁止拆成第1段/第2段/第3段多个节点、禁止为它建合成步骤；add_video 的 prompt 按起承转合时间轴写节拍（30 秒：0–6 秒起、6–15 秒承、15–24 秒转、24–30 秒合；更短时长等比缩放），每节拍写动作起止+镜头运动，人物锁定词逐字复用。有固定角色时顺序仍是三视图→首帧图→这 1 个视频节点。总时长>30 秒才拆段：每段≤30 秒（60 秒=2 段、90 秒=3 段、末段取余数），段标题用第N段。",
               "update_node 用 title 定位已有节点，content/prompt 为新值；delete_node 用 title 定位要删除的节点（仅用户明确要求删除时）；add_config 是生成配置节点（汇总上游批量生成）。",
               "用户要找现成素材/参考图（而非生成）时不要用 add_image 生成冒充搜索结果：actions 给空数组，reply 引导用户说「帮我找一些 XX 素材」或用 /找素材 关键词，系统会检索资产库、项目节点与网络图片。",
               "用户明确要生成图片/三视图/设定图时，actions 必须包含带英文 prompt 的 add_image 动作，不能只给 add_text 写方案、也不能只在 reply 里描述画面。",
               "【上下文与复用，必须遵守】先读对话历史与画布现状再规划：已有的剧本、分镜表、角色/场景资产（三视图等）、已生成或待生成的分段视频都必须复用——用 connect 把已有节点连到新节点、或用 update_node 补内容，禁止再用 add_* 新建同名/同角色/同段号的节点。只有确实缺失的才新建（例如已有林晓、泽塔三视图、只缺朵朵时，只补朵朵一个）。用户明确说重新做/换一版时才新建并在标题标注新版。",
               "【长视频续做】画布已有分镜表和分段节点时，用户说继续/生成完整/做完剩下的，是在已有进度上续推：不要重写分镜表、不要重建资产、不要在 reply 里重复整套方法说明，只报告本轮推进了哪几段、还剩哪几段。分段视频节点按段号一一对应已有节点，缺哪段补哪段。",
-              "【批次口径】长视频同一批最多 6 段，6 段会在同一批内由任务链逐段顺序生成并自动合成，不要声称「一条消息只能生成 1 条视频」；单条消息自动生成的普通图片最多 4 张。用户说「生成所有的动物/全部角色」时按角色名单逐个核对：缺哪个补哪个，不要把已有但未对应具体角色的泛用图算作某个角色的资产。",
-              `【长视频模式与顺序，本轮已定】本轮模式=${longVideoModeLabel(effectiveMode)}${detectedMode ? "（用户明确要求）" : "（未说明时默认分镜，或沿用已有进度）"}，分镜表开头必须注明模式。${effectiveMode === "continuous" ? "连贯模式：只建第 1 段首帧图节点，后续段不要建首帧图节点；每段提示词写承接上一段末尾动作/机位/光线、只写新增变化、人物锁定逐字复用。" : "分镜模式：本批每段建一张首帧图节点（标题含第N段首帧图），三视图连到首帧、首帧连到对应视频段。"}生成顺序严格串行：三视图→首帧→视频→合成，actions 顺序也按此排。`,
+              "【批次口径】长视频（>30 秒）同一批最多 6 段（约 180 秒），6 段会在同一批内由任务链逐段顺序生成并自动合成，不要声称「一条消息只能生成 1 条视频」；30 秒内一段直出不进批次。单条消息自动生成的普通图片最多 4 张。用户说「生成所有的动物/全部角色」时按角色名单逐个核对：缺哪个补哪个，不要把已有但未对应具体角色的泛用图算作某个角色的资产。",
+              longFormActive
+? `本轮模式=${longVideoModeLabel(effectiveMode)}${detectedMode? "（用户明确要求）": "（未说明时默认分镜，或沿用已有进度）"}，分镜表开头必须注明模式。${effectiveMode === "continuous"? "连贯模式：只建第 1 段首帧图节点，后续段不要建首帧图节点；每段提示词写承接上一段末尾动作/机位/光线、只写新增变化、人物锁定逐字复用。": "分镜模式：本批每段建一张首帧图节点（标题含第N段首帧图），三视图连到首帧、首帧连到对应视频段。"}生成顺序严格串行：三视图→首帧→逐段视频（每段≤30 秒）→合成，actions 顺序也按此排。`
+: "本轮不是长视频：总时长 ≤30 秒只建 1 个视频节点一段直出（不要第N段标题、不要合成）。有固定角色且画布上还没有三视图/首帧图时，先建三视图图片节点、再建首帧图节点、最后建这 1 个视频节点并依次连线，actions 顺序按此排；没有固定角色可直接建视频节点。",
               "reply 用简体中文：文本成果（选题/剧本/分镜/设定）给全文并用 Markdown 排版，操作说明简洁直接；不要提 JSON 或内部机制。",
             ].join("\n"),
             timeout_secs: 90,
@@ -6100,7 +6648,7 @@ export const Actions = {
         // 规划失败不无声卡住：生图意图改走直达生成链；其他意图把失败写进对话并明确报错可重试
         if (imageIntent && args.autoGenerate) {
           try {
-            const direct = await runDirectImageGeneration(ctx, args, project.id, canvas);
+            const direct = await runDirectImageGeneration(ctx, agentArgs, project.id, canvas);
             return { ok: true, reply: direct.reply };
           } catch { /* 落到下方统一报错 */ }
         }
@@ -6119,8 +6667,31 @@ export const Actions = {
         plan.reply = `${longVideoHeader(longVideo, effectiveMode, detectedMode !== null)}\n\n${plan.reply}`;
       }
 
-      // 执行动作
-      const titleToId = new Map<string, string>();
+       // 30 秒防拆段守卫（确定性，不靠规划模型自觉）：总时长 ≤30 秒且
+// 用户没明确要求拆段时，规划若仍建出多个「第N段」视频节点，只保留
+// 第一个、其余丢弃——30 秒一段直出，不拆 3 段、不进长视频链。
+const singleClipSeconds = parseDurationSeconds(intentText);
+if (
+singleClipSeconds!== null && singleClipSeconds <= SINGLE_CLIP_MAX_SECONDS
+&&!longVideo.explicitSplit &&!longFormActive
+) {
+const segVideoActions = plan.actions.filter(
+(a) => a.type === "add_video" && segmentNumberOf(a.title?? "")!== null,
+);
+if (segVideoActions.length >= 2) {
+let kept = false;
+plan.actions = plan.actions.filter((a) => {
+if (a.type === "add_video" && segmentNumberOf(a.title?? "")!== null) {
+if (kept) return false;
+kept = true;
+}
+return true;
+});
+plan.reply += `\n\n（时长口径：${singleClipSeconds} 秒在单条约 30 秒上限内，已按一段直出只建 1 个视频节点，不拆段、不合成；提示词按起承转合时间轴节拍推进。）`;
+}
+}
+// 执行动作
+const titleToId = new Map<string, string>();
       for (const n of canvas.nodes) titleToId.set(n.title, n.id);
       const maxX = canvas.nodes.reduce((m, n) => Math.max(m, n.x + n.w), 0);
       let cursorX = canvas.nodes.length ? maxX + 80 : 80;
@@ -6260,13 +6831,23 @@ export const Actions = {
           title,
           text: action.content?.slice(0, 20000),
           prompt: action.prompt?.slice(0, 4000),
-          status: "idle",
-          ratio: "landscape",
-          camera: "无",
-          duration: 10,
-        };
-        canvas.nodes.push(node);
-        createdNodes.push(node);
+           status: "idle",
+ratio: "landscape",
+camera: "无",
+// 时长按新口径落节点：长视频分段按段号分配（每段≤30 秒，
+// 末段取余数，如 45 秒=30+15）；单段按用户说的时长（≤30），
+// 没说默认 30 秒一段直出。
+duration: (() => {
+if (nodeType!== "video") return DEFAULT_VIDEO_SECONDS;
+const segNo = segmentNumberOf(title);
+if (segNo!== null && longVideo.totalSeconds) {
+return Math.max(3, Math.min(SINGLE_CLIP_MAX_SECONDS, longVideo.totalSeconds - (segNo - 1) * SINGLE_CLIP_MAX_SECONDS));
+}
+return Math.min(SINGLE_CLIP_MAX_SECONDS, parseDurationSeconds(intentText)?? DEFAULT_VIDEO_SECONDS);
+})(),
+};
+canvas.nodes.push(node);
+createdNodes.push(node);
         titleToId.set(title, node.id);
         cursorY += 440;
         if (cursorY > 960) {
@@ -6295,7 +6876,7 @@ export const Actions = {
         }
       }
 
-      if (args.skillIds.includes("builtin-organize") && !plan.actions.some((a) => a.type === "arrange")) {
+      if (enabledSkillIds.includes("builtin-organize") && !plan.actions.some((a) => a.type === "arrange")) {
         const positions = layoutCanvasByEdges(canvas.nodes, canvas.edges);
         for (const node of canvas.nodes) {
           const p = positions.get(node.id);
@@ -6343,7 +6924,7 @@ export const Actions = {
           genStartedAt: Date.now(),
           ratio: "landscape",
           camera: "无",
-          duration: 10,
+          duration: DEFAULT_VIDEO_SECONDS,
         };
         canvas.nodes.push(node);
         // 这张兜底图同样是本轮新建节点：被 @ 的参考一并连入
@@ -6433,7 +7014,7 @@ export const Actions = {
           canvas.longVideoProject = {
             title: derivedTitle || "长视频",
             sessionId: args.sessionId,
-            totalSeconds: longVideo.totalSeconds ?? prev?.totalSeconds ?? clipCount * 10,
+            totalSeconds: longVideo.totalSeconds?? prev?.totalSeconds?? scopedSegments.reduce((sum, n) => sum + (n.duration?? DEFAULT_VIDEO_SECONDS), 0)?? clipCount * SINGLE_CLIP_MAX_SECONDS,
             clipCount,
             scriptNodeId: cls.scripts[0]?.id ?? prev?.scriptNodeId,
             storyboardNodeId: cls.storyboards[0]?.id ?? prev?.storyboardNodeId,
@@ -6628,10 +7209,16 @@ export const Actions = {
       // completeVideoNode 回调逐段接力，本批齐了自动合成——同一批内不
       // 需要用户逐段发消息。发起结果补一条对话说明本轮推进范围。
       if ((longFormActive || segmentBatchActive) && args.autoGenerate && sequencePaused) {
+        // 本轮消息本身就是明确发起/代批授权：先登记本批，顺序门图片
+        // 完成后自动接力视频段，不让主人再点确认。
+        const authorizedCount = await authorizeLongVideoBatch(
+          ctx, args.sessionId, "agent-message",
+          `本批已授权，顺序门等待图片：${sequencePaused}`,
+        ).catch(() => 0);
         await db.insert(schema.chatMessages).values([
-          { role: "assistant", content: `长视频顺序门暂停：${sequencePaused}本轮没有发起任何视频段。`, sessionId: args.sessionId },
+          { role: "assistant", content: `长视频顺序门等待图片：${sequencePaused}本轮没有抢跑发起视频段${authorizedCount ? `；本批 ${authorizedCount} 段已登记授权，图片全部成功后自动逐段生成并合成，不用再确认` : ""}。`, sessionId: args.sessionId },
         ]);
-        longVideoPending = imgPending > 0;
+        longVideoPending = true;
       }
       if ((longFormActive || segmentBatchActive) && args.autoGenerate && !sequencePaused) {
         const freshProject = await loadProject(ctx);
@@ -6714,8 +7301,8 @@ export const Actions = {
         const jobAttempt = jobNode ? nextVideoAttempt(jobNode) : 1;
         // 渠道按视频分类路由：选了 API 就走 API，失败停在节点不改走 Muse
         const launched = await launchVideoRouted(ctx, {
-          nodeId: job.nodeId, prompt: job.prompt, promptDisplay: job.prompt,
-          camera: "无", duration: 10,
+           nodeId: job.nodeId, prompt: job.prompt, promptDisplay: job.prompt,
+camera: "无", duration: Math.min(SINGLE_CLIP_MAX_SECONDS, jobNode?.duration?? DEFAULT_VIDEO_SECONDS),
           refImages: upstreamImages.slice(0, 5).map((n) => ({ nodeId: n.id, title: n.title, dataBase64: "" })),
           museRefs: refs, attempt: jobAttempt,
         });
@@ -6745,7 +7332,7 @@ export const Actions = {
 
 
   resumeLongVideo: defineAction({
-    description: "续跑当前长视频任务链（额度防护：非 dryRun 必须 confirm=true，表示用户已确认本批预计消耗，Muse 原生生视频 ✦60/段、同批最多 6 段，另含顺序门待补三视图/首帧图预计；未确认时只返回预计消耗不生成）：严格串行顺序——全部角色三视图成功→首帧图→逐段视频→合成，三视图/首帧失败暂停后续并明示；分镜模式每段独立首帧，连贯模式只预生成第1段首帧、后续用真实末帧接力。保留已有分镜、图片资产与分段节点不重建。dryRun=true 时只校验顺序门与下一段参考图可读，不发起生成、不消耗额度。",
+    description: "续跑当前长视频任务链（总时长>30 秒才分段、每段≤30 秒；额度防护：非 dryRun 必须 confirm=true，表示用户已确认本批预计消耗，Muse 原生生视频 ✦60/段、同批最多 6 段约 180 秒，另含顺序门待补三视图/首帧图预计；未确认时只返回预计消耗不生成）：严格串行顺序——全部角色三视图成功→首帧图→逐段视频→合成，三视图/首帧失败暂停后续并明示；分镜模式每段独立首帧，连贯模式只预生成第1段首帧、后续用真实末帧接力。保留已有分镜、图片资产与分段节点不重建。dryRun=true 时只校验顺序门与下一段参考图可读，不发起生成、不消耗额度。",
     privileged: [
       privilegedContracts.verifyRefBlob,
       privilegedContracts.readBlobImageJpeg,
@@ -6778,6 +7365,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      await repairLongVideoRegistration(ctx).catch(() => false);
       const project = await loadProject(ctx);
       const canvas = parseCanvas(project.canvasJson);
       const progress = canvas.longVideoProject;
@@ -6927,7 +7515,7 @@ export const Actions = {
   }),
 
   createProject: defineAction({
-    description: "新建一个画布项目并切换过去（可带导入的画布 JSON；imported=true 时按导入画布冻结自动续跑、清空授权与生成中状态，确认预计消耗前不生成）。",
+    description: "新建一个画布项目并切换过去（自动续跑默认开启；可带导入的画布 JSON，imported=true 时冻结未确认批次、清空授权与生成中状态，确认预计消耗前不生成，确认后自动接力）。",
     request: z.object({
       name: z.string().trim().min(1).max(80).default("未命名项目"),
       canvas: canvasSchema.optional(),
@@ -6954,7 +7542,7 @@ export const Actions = {
   }),
 
   setAutoResume: defineAction({
-    description: "额度防护开关：开启/关闭当前项目打开画布时自动续跑长视频。开启必须 confirm=true（用户已确认自动生成会消耗 Muse 额度，生视频 ✦60/段、同批最多 6 段），开启后若有待生成段立即接力；关闭会同时撤销未发起段的批次授权（已在生成的那一段会完成，后续段暂停等待确认）。",
+    description: "额度防护开关：当前项目自动续跑默认开启，打开/刷新画布自动接力已确认/已代批批次内待生成段（生视频 ✦60/段、同批最多 6 段），不新开未授权批次；一键关闭会记录明确关闭并撤销未发起段授权（已在生成的那一段会完成，后续段暂停），重新开启后只接力已授权批次。",
     privileged: [
       privilegedContracts.verifyRefBlob,
       privilegedContracts.readBlobImageJpeg,
@@ -6977,48 +7565,50 @@ export const Actions = {
       const project = await loadProject(ctx);
       const canvas = parseCanvas(project.canvasJson);
       const summary = quotaGuardSummary(canvas, await videoRouteInfo(ctx), await imageRouteInfo(ctx));
-      if (args.enabled && !args.confirm) {
-        return {
-          ok: false,
-          autoResumeEnabled: canvas.quotaGuard.autoResumeEnabled,
-          frozen: canvas.quotaGuard.frozen,
-          estimatedBatchCost: summary.estimatedBatchCost,
-          message: `未确认，未开启：自动续跑会在打开画布时自动生成长视频分段（视频渠道 ${summary.videoRouteLabel}、同批最多 6 段，本批预计 Muse 消耗 ✦${summary.estimatedBatchCost}）。确认后传 confirm=true。`,
-        };
-      }
       await mutateCanvas(ctx, (c) => {
         c.quotaGuard.autoResumeEnabled = args.enabled;
-        if (args.enabled) {
-          c.quotaGuard.frozen = false;
-        } else if (c.longVideoProject) {
+        c.quotaGuard.autoResumeExplicit = true;
+        c.quotaGuard.autoResumeUpdatedAt = Date.now();
+        if (args.enabled && c.longVideoProject && c.longVideoProject.status === "awaiting_confirm") {
+          c.longVideoProject.note = (c.longVideoProject.authorizedSegmentIds ?? []).length
+            ? "自动续跑已开启：本批已授权，打开画布自动逐段接力"
+            : "自动续跑已开启（默认）：本批尚未确认/代批，确认本批后自动逐段接力，不用逐次点击";
+          c.longVideoProject.updatedAt = Date.now();
+        }
+        if (!args.enabled && c.longVideoProject) {
           // 关闭即暂停：撤销未发起段授权，已生成中的一段完成后不再接力
           c.longVideoProject.authorizedSegmentIds = [];
           c.longVideoProject.authorizationSource = undefined;
-          if (c.longVideoProject.status === "generating") {
-            const anyGenerating = c.longVideoProject.segmentNodeIds.some(
-              (id) => c.nodes.find((n) => n.id === id)?.status === "generating",
-            );
-            if (!anyGenerating) c.longVideoProject.status = "awaiting_confirm";
+          const anyGenerating = c.longVideoProject.segmentNodeIds.some(
+            (id) => c.nodes.find((n) => n.id === id)?.status === "generating",
+          );
+          if (c.longVideoProject.status === "generating" && !anyGenerating) {
+            c.longVideoProject.status = "awaiting_confirm";
           }
+          c.longVideoProject.note = anyGenerating
+            ? "自动续跑已关闭：正在生成的一段会完成，未发起段授权已撤销，后续暂停等待确认"
+            : "自动续跑已关闭：未发起段授权已撤销，确认续跑或重新开启自动续跑后才生成";
           c.longVideoProject.updatedAt = Date.now();
         }
       });
       let message = args.enabled
-        ? `已开启自动续跑：以后打开/刷新画布会自动接力未完成长视频（同批最多 6 段，视频渠道 ${summary.videoRouteLabel}）。`
-        : "已关闭自动续跑并暂停未发起分段：打开画布不会自动生成，已在生成的那一段会完成，后续段等你确认。";
+        ? `已开启自动续跑：打开/刷新画布会自动接力已确认/已代批批次（同批最多 6 段，视频渠道 ${summary.videoRouteLabel}），未授权批次仍停住报批。`
+        : "已关闭自动续跑并暂停未发起分段：已在生成的那一段会完成，未发起段授权已撤销，后续段等你确认。";
       if (args.enabled) {
         const fresh = parseCanvas((await loadProject(ctx)).canvasJson);
         const freshSummary = quotaGuardSummary(fresh, await videoRouteInfo(ctx), await imageRouteInfo(ctx));
         // 有 generating 节点也尝试接力：真在生成的段 startLongVideoBatch
         // 只登记授权不重复发起；僵死的上游图（假生成中）靠顺序门认领
         // 重新发起——旧版见 generating 就不接力，僵死图永远等不到自愈。
-        if (fresh.longVideoProject?.segmentNodeIds.length && freshSummary.pendingSegments > 0) {
+        if (fresh.longVideoProject?.segmentNodeIds.length && freshSummary.pendingSegments > 0 && freshSummary.authorizedSegments > 0) {
           const batch = await startLongVideoBatch(ctx, fresh.longVideoProject.sessionId, "auto-resume");
           if (batch.started.length) {
-            message += ` 已立即开始本批 ${batch.batchCount} 段（预计 ✦${batch.estimatedCost}），先生成《${batch.started[0]}》。`;
+            message += ` 已立即接力本批 ${batch.batchCount} 段（预计 ✦${batch.estimatedCost}），先生成《${batch.started[0]}》。`;
           } else if (batch.deferred) {
             message += " 下一段参考图暂未就绪，就绪后会自动发起。";
           }
+        } else if (freshSummary.pendingSegments > 0) {
+          message += ` 当前还有 ${freshSummary.pendingSegments} 段未授权，本批预计 ✦${freshSummary.estimatedBatchCost}，确认本批后会自动逐段接力。`;
         }
       }
       const after = parseCanvas((await loadProject(ctx)).canvasJson);
@@ -7050,22 +7640,48 @@ export const Actions = {
   }),
 
   deleteProject: defineAction({
-    description: "删除一个画布项目（至少保留一个）。",
-    request: z.object({ projectId: z.number().int().positive() }),
-    response: z.object({ ok: z.boolean(), error: z.string().optional() }),
+    description: "删除一个画布项目（至少保留一个；同时清掉该项目未完成的第三方生成任务记录，避免孤儿任务回写或重试。清空重做时先新建空白项目再逐个删旧项目）。",
+    request: z.object({
+      projectId: z.number().int().positive(),
+      force: z.boolean().default(false),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().optional(),
+      activeProjectId: z.number().optional(),
+      deletedJobs: z.number().optional(),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.projects).orderBy(asc(schema.projects.id));
       if (rows.length <= 1) return { ok: false, error: "至少保留一个项目" };
       const target = rows.find((r) => r.id === args.projectId);
       if (!target) return { ok: false, error: "项目不存在" };
+      const jobs = await db.select().from(schema.apiJobs).where(eq(schema.apiJobs.projectId, args.projectId));
+      // 生成/合成进行中默认拒绝删除（项目在生产中途消失的防线）；主人
+      // 明确强制删除（force=true）才放行，孤儿回调会因节点不存在被拒绝。
+      if (!args.force) {
+        const generating = parseCanvas(target.canvasJson).nodes.filter((n) => n.status === "generating");
+        const pendingJobs = jobs.filter((j) => j.status === "pending");
+        if (generating.length || pendingJobs.length) {
+          return {
+            ok: false,
+            error: `该项目还有 ${generating.length} 个节点生成中、${pendingJobs.length} 个第三方任务未完成，已拒绝删除以免成片丢失；等生成结束再删，或确认强制删除`,
+          };
+        }
+      }
+      await db.delete(schema.apiJobs).where(eq(schema.apiJobs.projectId, args.projectId));
       await db.delete(schema.projects).where(eq(schema.projects.id, args.projectId));
+      let activeProjectId = rows.find((r) => r.active === 1 && r.id !== args.projectId)?.id;
       if (target.active === 1) {
         const next = rows.find((r) => r.id !== args.projectId);
-        if (next) await db.update(schema.projects).set({ active: 1 }).where(eq(schema.projects.id, next.id));
+        if (next) {
+          await db.update(schema.projects).set({ active: 1 }).where(eq(schema.projects.id, next.id));
+          activeProjectId = next.id;
+        }
       }
       ctx.invalidateQueries();
-      return { ok: true };
+      return { ok: true, activeProjectId, deletedJobs: jobs.length };
     },
   }),
 
@@ -7872,15 +8488,158 @@ export const Actions = {
     },
   }),
 
-  clearChat: defineAction({
-    description: "删除右侧 Agent 的指定会话记录。",
-    request: z.object({ sessionId: z.string().max(64).default("default") }),
-    response: z.object({ ok: z.boolean() }),
+  addApiUsageEntry: defineAction({
+    description: "手动加入一条第三方 API 用量记录（账本只自动记录 Muse 消耗，API 由用户选择是否手动记）：填说明、金额/数量与单位（如 ¥ / $ / 次 / token），与 Muse 合计分开、不计入 ✦ 合计。",
+    request: z.object({
+      label: z.string().trim().min(1, "请填写说明").max(120),
+      amount: z.number().finite().min(0).max(1_000_000_000),
+      unit: z.string().trim().max(16).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), id: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      await db.delete(schema.chatMessages).where(eq(schema.chatMessages.sessionId, args.sessionId));
+      const inserted = await db.insert(schema.usageLog).values({
+        kind: "api-manual",
+        label: args.label,
+        cost: 0,
+        source: "api-manual",
+        amount: args.amount,
+        unit: args.unit,
+      }).returning({ id: schema.usageLog.id });
       ctx.invalidateQueries();
-      return { ok: true };
+      return { ok: true, id: inserted[0]?.id ?? 0 };
+    },
+  }),
+
+  deleteApiUsageEntry: defineAction({
+    description: "删除一条用户手动加入的第三方 API 用量记录（只能删手动加入的；Muse 自动记录与历史 API 自动记录不删）。",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean(), deleted: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const deleted = await db.delete(schema.usageLog)
+        .where(and(eq(schema.usageLog.id, args.id), eq(schema.usageLog.source, "api-manual")))
+        .returning({ id: schema.usageLog.id });
+      ctx.invalidateQueries();
+      return { ok: true, deleted: deleted.length };
+    },
+  }),
+
+  clearChat: defineAction({
+    description: "删除右侧 Agent 会话记录：默认删指定 sessionId；all=true 时清空全部会话消息（清空重做用，不动项目、服务商、路由、额度与用量流水），返回实际删除条数。",
+    request: z.object({
+      sessionId: z.string().max(64).default("default"),
+      all: z.boolean().default(false),
+    }),
+    response: z.object({ ok: z.boolean(), deleted: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = args.all
+        ? await db.select().from(schema.chatMessages)
+        : await db.select().from(schema.chatMessages).where(eq(schema.chatMessages.sessionId, args.sessionId));
+      if (args.all) await db.delete(schema.chatMessages);
+      else await db.delete(schema.chatMessages).where(eq(schema.chatMessages.sessionId, args.sessionId));
+      ctx.invalidateQueries();
+      return { ok: true, deleted: rows.length };
+    },
+  }),
+
+  // 定向清理（主人明确指令专用）：一次性删掉某个已取消任务的全部痕迹——
+  // 指定画布项目（含节点与该项目的第三方任务记录）、指定会话的全部聊天
+  // 消息、指定 id 的用量流水（Muse 自动记录与历史 API 自动记录也删，
+  // 但仅限显式传入的 id）。bossApproved 必须为 true、reason 必须写主人
+  // 原话，否则拒绝且不删任何东西。其他项目、服务商、模型路由、额度
+  // 快照一律不动；媒体 blob 不删（可能被其他项目引用）。
+  purgeproject: defineAction({
+    description: "定向清理已取消任务（主人明确指令专用，bossApproved 必须为 true、reason 写主人原话）：删除指定画布项目（含节点与该项目未完成/全部第三方任务记录）、指定会话的全部聊天消息、指定 id 的用量流水条目（包括 Muse 自动记录与历史 API 自动记录，仅限显式传入的 id）；当前项目被删则切到剩余项目；其他项目、服务商、路由、额度快照不动。bossApproved 非 true 时拒绝且不删任何东西。",
+    request: z.object({
+      projectId: z.number().int().positive(),
+      sessionIds: z.array(z.string().trim().min(1).max(64)).max(50).default([]),
+      usageIds: z.array(z.number().int().positive()).max(500).default([]),
+      bossApproved: z.boolean(),
+      reason: z.string().trim().min(1, "reason 必须写主人原话").max(500),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().optional(),
+      projectDeleted: z.boolean(),
+      deletedJobs: z.number(),
+      deletedChatMessages: z.number(),
+      deletedUsageEntries: z.number(),
+      activeProjectId: z.number().optional(),
+    }),
+    async handler(ctx, args) {
+      if (args.bossApproved !== true) {
+        return {
+          ok: false,
+          error: "purgeproject 需要主人明确指令：bossApproved 必须为 true，未删除任何数据",
+          projectDeleted: false,
+          deletedJobs: 0,
+          deletedChatMessages: 0,
+          deletedUsageEntries: 0,
+        };
+      }
+      const db = ctx.db<typeof schema>();
+      const sessionIds = [...new Set(args.sessionIds)];
+      const usageIds = [...new Set(args.usageIds)];
+
+      const rows = await db.select().from(schema.projects).orderBy(asc(schema.projects.id));
+      const target = rows.find((r) => r.id === args.projectId);
+
+      // 该项目的第三方任务记录全部删除（未完成的一并清掉，避免孤儿任务
+      // 回写或重试；已完成/失败的也是该项目的记录，随项目一起清）。
+      // 计数一律删除前先查（同 clearChat 口径），不依赖 delete returning。
+      const jobRows = await db.select({ id: schema.apiJobs.id }).from(schema.apiJobs)
+        .where(eq(schema.apiJobs.projectId, args.projectId));
+      await db.delete(schema.apiJobs).where(eq(schema.apiJobs.projectId, args.projectId));
+
+      let projectDeleted = false;
+      if (target) {
+        await db.delete(schema.projects).where(eq(schema.projects.id, args.projectId));
+        projectDeleted = true;
+      }
+
+      // 当前项目被删（或剩余项目里没有 active）则切到剩余的第一个项目；
+      // 一个项目都不剩时不新建，下次打开画布 loadProject 会自动建空白项目。
+      const remaining = rows.filter((r) => r.id !== args.projectId);
+      let activeProjectId = remaining.find((r) => r.active === 1)?.id;
+      if (activeProjectId === undefined && remaining.length > 0) {
+        const next = remaining[0];
+        if (next) {
+          await db.update(schema.projects).set({ active: 1 }).where(eq(schema.projects.id, next.id));
+          activeProjectId = next.id;
+        }
+      }
+
+      let deletedChatMessages = 0;
+      if (sessionIds.length > 0) {
+        const rowsToDelete = await db.select({ id: schema.chatMessages.id }).from(schema.chatMessages)
+          .where(inArray(schema.chatMessages.sessionId, sessionIds));
+        await db.delete(schema.chatMessages)
+          .where(inArray(schema.chatMessages.sessionId, sessionIds));
+        deletedChatMessages = rowsToDelete.length;
+      }
+
+      // 用量流水只删显式传入的 id，不按 source 过滤：Muse 自动记录、
+      // 历史 API 自动记录、手动记录都在可删范围内，未传入的一律不动。
+      let deletedUsageEntries = 0;
+      if (usageIds.length > 0) {
+        const rowsToDelete = await db.select({ id: schema.usageLog.id }).from(schema.usageLog)
+          .where(inArray(schema.usageLog.id, usageIds));
+        await db.delete(schema.usageLog)
+          .where(inArray(schema.usageLog.id, usageIds));
+        deletedUsageEntries = rowsToDelete.length;
+      }
+
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        projectDeleted,
+        deletedJobs: jobRows.length,
+        deletedChatMessages,
+        deletedUsageEntries,
+        activeProjectId,
+      };
     },
   }),
 } satisfies ActionsModule;
